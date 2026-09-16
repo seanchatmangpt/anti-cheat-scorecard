@@ -30,6 +30,13 @@ func TestShouldScanAntiCheatEvidenceFormats(t *testing.T) {
 		{"vendor/evidence/run.log", false},
 		{"node_modules/report.json", false},
 		{"artifacts/image.png", false},
+		// Stale agent worktrees are duplicate copies of the repo tree, not
+		// authored source: excluded at any nesting depth (BENCHMARKS.md).
+		{".claude/worktrees/session-1/src/main.go", false},
+		{".claude/worktrees/session-1/vendor/ggen/pack.toml", false},
+		{"nested/.claude/worktrees/old/check.py", false},
+		// Other .claude content is real authored config and stays in scope.
+		{".claude/settings.json", true},
 	}
 
 	for _, tt := range tests {
