@@ -39,11 +39,13 @@ symlinks (`docs/metrics/latest.html` etc.). The scan handled these
 correctly — `level=error msg="skipping dangling symlink"` and continued
 rather than crashing — but a meaningful fraction of the 41s is real work
 spent re-scanning duplicate vendored content inside abandoned worktrees, not
-scanning the repo's own authored source. A real repo with clean worktree
-hygiene (or a `.gitignore`-aware walk skipping `.claude/worktrees/`) would
-scan measurably faster; this wasn't optimized in this pass — flagged here as
-a genuine, named improvement opportunity rather than silently absorbed into
-the number.
+scanning the repo's own authored source. Follow-up landed since: the
+Anti-Cheat scan scope now excludes `.claude/worktrees/` entirely
+(`antiCheatSkipDirs` in `checks/raw/anti_cheat.go`), so those files are
+neither read nor pattern-matched — the original 41.27s number predates that
+fix and has not been re-measured on the same corpus. The localdir walk
+itself still stats those directories; walk-level pruning was not done in
+this pass.
 
 ```
 go build -o /tmp/anti-cheat-scorecard-bin .

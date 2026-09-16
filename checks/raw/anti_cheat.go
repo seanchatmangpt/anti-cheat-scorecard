@@ -38,6 +38,11 @@ const maxAntiCheatFileBytes = 2 << 20 // 2 MiB
 var antiCheatSkipDirs = []string{
 	"/vendor/", "/node_modules/", "/.git/", "/dist/", "/build/",
 	"/target/", "/.next/", "/venv/", "/.venv/", "/__pycache__/",
+	// Stale agent session worktrees: each is a full duplicate copy of the
+	// repo tree from a past agent session, not authored source. Real
+	// benchmark evidence (BENCHMARKS.md, 38K-file stress test): re-scanning
+	// these duplicates was a meaningful fraction of total scan wall-clock.
+	"/.claude/worktrees/",
 }
 
 // antiCheatScanExtensions are the file extensions worth running pattern
