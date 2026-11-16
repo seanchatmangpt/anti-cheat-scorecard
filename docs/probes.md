@@ -438,6 +438,20 @@ If no patterns in this category are found anywhere in the repository, the probe 
 If no patterns in this category are found anywhere in the repository, the probe returns a single OutcomeTrue finding.
 
 
+## llmCheatGovernedExecutionIntegrity
+
+**Lifecycle**: experimental
+
+**Description**: Governed-execution integrity violations (receipts, replay, subject identity, generated-source authority, typed refusals, SELECT/CONSTRUCT/DO separation)
+
+**Motivation**: Standing must be bound to exact subjects and fresh evidence, generated projections must stay non-authoritative, typed refusal boundaries must be preserved, SELECT/CONSTRUCT/DO must stay separated, and CI is evidence transport rather than authority. Claims that bypass any of these governed execution boundaries are LLM cheats: they borrow authority from receipts, heads, or CI runs that do not actually govern the current subject.
+
+**Implementation**: The implementation filters the shared Anti-Cheat result for the "governed-execution-integrity" category and returns one finding for each matched violation across non-vendored source, workflow, and documentation surfaces. Patterns in this category include ci-success-claims-authority, exact-head-claim-with-floating-ref, generated-projection-claims-authority, historical-receipt-promotes-current-head, and receipt-subject-head-mismatch.
+
+**Outcomes**: If one or more governed-execution-integrity patterns are found, the probe returns one OutcomeFalse finding per match, naming the pattern ID, file, and line.
+If no governed-execution-integrity patterns are found, the probe returns a single OutcomeTrue finding.
+
+
 ## llmCheatHollowImplementation
 
 **Lifecycle**: experimental
