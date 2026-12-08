@@ -1,724 +1,264 @@
-# OpenSSF Scorecard
+# anti-cheat-scorecard
 
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/ossf/scorecard/badge)](https://scorecard.dev/viewer/?uri=github.com/ossf/scorecard)
-[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/5621/badge)](https://www.bestpractices.dev/projects/5621)
-[![build](https://github.com/ossf/scorecard/actions/workflows/main.yml/badge.svg)](https://github.com/ossf/scorecard/actions/workflows/main.yml)
-[![CodeQL](https://github.com/ossf/scorecard/actions/workflows/codeql-analysis.yml/badge.svg)](https://github.com/ossf/scorecard/actions/workflows/codeql-analysis.yml)
-[![Go Reference](https://pkg.go.dev/badge/github.com/ossf/scorecard/v4.svg)](https://pkg.go.dev/github.com/ossf/scorecard/v4)
-[![Go Report Card](https://goreportcard.com/badge/github.com/ossf/scorecard/v4)](https://goreportcard.com/report/github.com/ossf/scorecard/v4)
-[![codecov](https://codecov.io/gh/ossf/scorecard/branch/main/graph/badge.svg?token=PMJ6NAN9J3)](https://codecov.io/gh/ossf/scorecard)
-[![SLSA 3](https://slsa.dev/images/gh-badge-level3.svg)](https://slsa.dev)
-[![Slack](https://img.shields.io/badge/slack-openssf/scorecard-white.svg?logo=slack)](https://slack.openssf.org/#scorecard)
+`anti-cheat-scorecard` is a Go fork of [`ossf/scorecard`](https://github.com/ossf/scorecard) that adds one
+check, **Anti-Cheat**, to the OpenSSF Scorecard supply-chain scanner. `go.mod` still declares the upstream
+module path (`module github.com/ossf/scorecard/v5`, `go 1.25.6`), `main.go` is "Package main of OSSF
+Scorecard", and `checks/anti_cheat.go` holds the fork's rationale in the `CheckAntiCheat` doc comment:
+upstream Scorecard evaluates whether a repository's supply chain is secured, while Anti-Cheat evaluates
+whether the repository's own code and history contain a fabricated, hollow, or unfalsifiable claim of
+correctness. It does this by repurposing Scorecard's probe architecture rather than by adding a separate
+tool.
 
-<img align="right" src="artwork/openssf_security_compressed.png" width="200" height="400">
+## Fork notice
 
-> **This repository is `seanchatmangpt/anti-cheat-scorecard`, a fork of
-> [`ossf/scorecard`](https://github.com/ossf/scorecard).** It is not affiliated with
-> or endorsed by the OpenSSF, and its badges above still point at upstream's own
-> real status (kept intact — they document the code this fork inherited, not this
-> fork's own CI). Everything below this notice is upstream's original README,
-> unedited, and still accurately describes the ~20 real supply-chain-security
-> checks this fork inherited unchanged.
->
-> **What's genuinely new here:** one additional check, **`Anti-Cheat`**
-> (`checks/anti_cheat.go`, `checks/raw/anti_cheat.go`,
-> `checks/evaluation/anti_cheat.go`), built by repurposing Scorecard's own proven
-> probe architecture (`probes/<name>/{impl.go,def.yml,impl_test.go}`,
-> `internal/probes`, `zrunner`) for a different question than upstream Scorecard
-> asks. Upstream asks *"is this repo's supply chain secured?"* — license, branch
-> protection, SAST, signed releases, pinned dependencies, and so on. `Anti-Cheat`
-> asks *"does this repo's own code and history contain a fabricated, hollow, or
-> unfalsifiable claim of correctness?"* — 50 independent pattern detectors under
-> [`internal/llmcheat/patterns/`](internal/llmcheat/patterns/), grouped into 7
-> categories (fabricated claims, hollow implementations, test-integrity
-> violations, generated-artifact tampering, RDF/SPARQL/SHACL integrity,
-> determinism/provenance violations, complexity-driven obfuscation), each its own
-> self-contained Go subpackage with real Chicago-style tests (no mocking — see
-> `~/.claude/rules/testing-chicago-style.md`'s discipline, which this fork's own
-> `test-integrity-violation` category exists specifically to detect elsewhere).
->
-> This check consolidates what was previously scattered across roughly 177 files
-> in about 31 sibling repositories (ad hoc `scripts/*.py` variants of the same
-> idea) and a separate, narrower Rust LSP tool
-> ([`anti-llm-cheat-lsp`](https://github.com/seanchatmangpt/anti-llm-cheat-lsp),
-> which had zero RDF/Turtle/SPARQL coverage and two dead rule stubs) into one
-> tool with one real, extensible architecture — reusing Scorecard's own
-> `def.yml`/`impl.go`/generated-docs/SARIF/OIDC-publish conventions rather than
-> inventing a parallel one. See `checks/anti_cheat.go` for the full rationale.
->
-> Run it the same way you'd run any Scorecard check (from this module's root —
-> real, end-to-end verified against this repo's own tree before this line was written):
-> `go run . --local /path/to/repo --checks Anti-Cheat --format json`
+This repository is `seanchatmangpt/anti-cheat-scorecard`. It is not affiliated with or endorsed by the
+OpenSSF. Everything upstream is inherited unchanged (scanner, cron, attestor, GitHub Action plumbing,
+docs) except where this README says otherwise. Upstream's artifacts do not come from this fork:
 
-## Overview
+- The badges at the top of upstream's README (scorecard.dev, bestpractices.dev, upstream CI, pkg.go.dev,
+  goreportcard, codecov) report the status of `ossf/scorecard`, not of this repository.
+- The Docker image `ghcr.io/ossf/scorecard` and the binaries on upstream's release page are built from
+  upstream. The Anti-Cheat check is only available by building from this source tree (see
+  [Getting started](#getting-started)).
 
--   [What Is Scorecard?](#what-is-scorecard)
--   [Prominent Scorecard Users](#prominent-scorecard-users)
--   [View a Project's Score](#view-a-projects-score)
--   [Scorecard's Public Data](#public-data)
+## What Scorecard does
 
-## Using Scorecard
+Scorecard is an automated tool that assesses a number of heuristics ("checks") associated with software
+security and assigns each check a score of 0-10. The aggregate score is a risk-weighted average
+(Critical 10, High 7.5, Medium 5, Low 2.5). The checks are heuristics and produce false positives and
+false negatives; an aggregate score says nothing about which individual behaviors a repository does or
+does not practice, and Scorecard is not intended to be a definitive report or requirement that all
+projects should follow. Its goals are to automate analysis of the security posture of open source
+projects, use that data to improve the projects the world depends on, and act as a measurement tool for
+existing policies.
 
--   [Scorecard GitHub Action](#scorecard-github-action)
--   [Scorecard REST API](#scorecard-rest-api)
--   [Scorecard Badges](#scorecard-badges)
--   [Scorecard Command Line Interface](#scorecard-command-line-interface)
-    -   [Prerequisites](#prerequisites)
-    -   [Installation](#installation)
-    -   [Authentication](#authentication)
-    -   [Basic Usage](#basic-usage)
+### Checks at HEAD
 
-## Checks
+`checks/all_checks.go` registers the checks; `getAll` excludes only the experimental `Webhooks` and
+`SBOM` checks from the default set. Risk levels for the upstream checks are from upstream's table;
+Anti-Cheat's risk is from `docs/checks/internal/checks.yaml`.
 
--   [Default Scorecard Checks](#scorecard-checks)
--   [Detailed Check Documentation](docs/checks.md) (Scoring Criteria, Risks, and
-    Remediation)
--   [Beginner's Guide to Scorecard Checks](#beginners-guide-to-scorecard-checks)
+| Check | Risk | Question |
+| --- | --- | --- |
+| Anti-Cheat | Medium | Does the code contain fabricated, hollow, or unfalsifiable claims of correctness? (this fork) |
+| Binary-Artifacts | High | Is the project free of checked-in binaries? |
+| Branch-Protection | High | Does the project use branch protection? |
+| CI-Tests | Low | Does the project run tests in CI? |
+| CII-Best-Practices | Low | Has the project earned an OpenSSF Best Practices badge? |
+| Code-Review | High | Does the project practice code review before code is merged? |
+| Contributors | Low | Does the project have contributors from at least two organizations? |
+| Dangerous-Workflow | Critical | Does the project avoid dangerous patterns in GitHub Action workflows? |
+| Dependency-Update-Tool | High | Does the project use tools to help update its dependencies? |
+| Fuzzing | Medium | Does the project use fuzzing tools? |
+| License | Low | Does the project declare a license? |
+| Maintained | High | Is the project at least 90 days old, and maintained? |
+| Pinned-Dependencies | Medium | Does the project declare and pin dependencies? |
+| Packaging | Medium | Does the project build and publish official packages from CI/CD? |
+| SAST | Medium | Does the project use static analysis tools? |
+| Security-Policy | Medium | Does the project contain a security policy? |
+| Signed-Releases | High | Does the project cryptographically sign releases? |
+| Token-Permissions | High | Does the project declare GitHub workflow tokens as read only? |
+| Vulnerabilities | High | Does the project have unfixed vulnerabilities (via OSV)? |
 
-## Other Important Recommendations
--   [Two-factor Authentication (2FA)](#two-factor-authentication-2fa)
+Scoring criteria, risks and remediation for every check, including Anti-Cheat, are in
+[`docs/checks.md`](docs/checks.md). Beginner guidance is in [`docs/beginner-checks.md`](docs/beginner-checks.md).
 
-## Scoring
--   [Aggregate Score](#aggregate-score)
+## The Anti-Cheat check
 
-## Contribute
+Anti-Cheat is the fork's whole reason for existing. It consolidates what the `CheckAntiCheat` doc comment
+describes as roughly 177 files across about 31 sibling repositories (ad hoc `scripts/*.py` variants of the
+same idea) and a separate, narrower Rust LSP tool
+([`anti-llm-cheat-lsp`](https://github.com/seanchatmangpt/anti-llm-cheat-lsp)) into one tool that reuses
+Scorecard's own `def.yml` / `impl.go` / generated-docs / SARIF / OIDC-publish conventions.
 
--   [Report Problems](#report-problems)
--   [Code of Conduct](CODE_OF_CONDUCT.md)
--   [Contribute to Scorecard ](CONTRIBUTING.md)
--   [Add a New Check](checks/write.md)
--   [Connect with the Scorecard Community](#connect-with-the-scorecard-community)
--   [Report a Security Issue](SECURITY.md)
+### Shape of the implementation
 
-## FAQ
+- `internal/llmcheat/llmcheat.go` defines the `Pattern` interface: a pure `(path, file content) -> matches`
+  detector with an `ID()`, a `Category()`, and `Detect()`. It has zero dependency on the `checker` or
+  `checks` packages so detectors stay independently unit-testable with fixture strings and no mocking.
+- `internal/llmcheat/patterns/<id>/detect.go` holds one detector per subpackage; `all.go` is the single
+  registration bridge that blank-imports every one of them.
+- `checks/raw/anti_cheat.go` walks the repository through the real `RepoClient` (GitHub, GitLab or local
+  directory) and runs every registered pattern against each in-scope file.
+- `checks/evaluation/anti_cheat.go` applies the score: each of the nine probes wraps one category, a
+  probe is clean when it produced zero `OutcomeFalse` findings, and the score is the proportion of clean
+  categories.
+- `checks/anti_cheat.go` registers the check as `CommitBased` and `FileBased` and wires raw collection,
+  probe evaluation (`zrunner.Run(pRawResults, probes.AntiCheat)`) and scoring together.
 
-- [FAQ](docs/faq.md)
+### Detectors and categories at HEAD
 
-## Overview
-
-### What is Scorecard?
-We created Scorecard to help open source maintainers improve their security
-best practices and to help open source consumers judge whether their dependencies
-are safe.
-
-Scorecard is an automated tool that assesses a number of important heuristics
-[("checks")](#scorecard-checks) associated with software security and assigns
-each check a score of 0-10. You can use these scores to understand specific
-areas to improve in order to strengthen the security posture of your project.
-You can also assess the risks that dependencies introduce, and make informed
-decisions about accepting these risks, evaluating alternative solutions, or
-working with the maintainers to make improvements.
-
-The inspiration for Scorecard’s logo:
-["You passed! All D's ... and an A!"](https://youtu.be/rDMMYT3vkTk)
-
-#### Project Goals
-
-1.  Automate analysis and trust decisions on the security posture of open source
-    projects.
-
-1.  Use this data to proactively improve the security posture of the critical
-    projects the world depends on.
-
-1. Act as a measurement tool for existing policies
-
-    If OSS consumers require certain behaviors from their dependencies,
-    Scorecard can be used to measure those. With the V5 release, we see
-    Structured Results as a way of doing this if there is a supported analysis.
-    Instead of relying on an aggregate score of X/10, or a Maintained score of
-    Y/10, an OSS consumer may want to ensure the repo they're depending on
-    isn't archived (which is covered by the `archived` probe). The OpenSSF
-    takes this approach with its own Security Baseline for projects.
-
-#### Project Non-Goals
-
-1.  To be a definitive report or requirement that all projects should follow.
-
-    Scorecard is not intended to be a one-size-fits-all solution. Every step of
-    making our results is opinionated: what checks get included or excluded,
-    the importance of each check, and how scores are calculated. The checks
-    themselves are heuristics; there are false positives and false negatives.
-
-    Whether it’s due to applicability, or feasibility, or a matter of opinion,
-    what's included or excluded from Scorecard results leads to a lot of
-    discussion. It’s impossible to create a Scorecard that satisfies everyone
-    because different audiences will care about different subsets of behavior.
-
-    Aggregate scores in particular tells you nothing about what individual
-    behaviors a repository is or is not doing. Many check scores are aggregated
-    into a single score, and there’s multiple ways of arriving at the same
-    score. These scores change as we add new heuristics or refine the existing
-    ones.
-
-### Prominent Scorecard Users
-
-Scorecard has been run on thousands of projects to monitor and track security
-metrics. Prominent projects that use Scorecard include:
-
--   [Tensorflow](https://github.com/tensorflow/tensorflow)
--   [Angular](https://github.com/angular/angular)
--   [Flutter](https://github.com/flutter/flutter)
--   [sos.dev](https://sos.dev)
--   [deps.dev](https://deps.dev)
-
-### View a Project's Score
-
-To see scores for projects regularly scanned by Scorecard, navigate to the [webviewer](https://scorecard.dev/viewer/?uri=). You can also replace the placeholder text (platform, user/org, and repository name) in the following template link to generate a custom Scorecard link for a repo:
-`https://scorecard.dev/viewer/?uri=<github_or_gitlab>.com/<user_name_or_org>/<repository_name>`
-
-For example:
- - [https://scorecard.dev/viewer/?uri=github.com/ossf/scorecard](https://scorecard.dev/viewer/?uri=github.com/ossf/scorecard)
- - [https://scorecard.dev/viewer/?uri=gitlab.com/fdroid/fdroidclient](https://scorecard.dev/viewer/?uri=gitlab.com/fdroid/fdroidclient)
-
-To view scores for projects not included in the webviewer, use the [Scorecard CLI](#scorecard-command-line-interface).
-
-### Public Data
-
-We run a weekly Scorecard scan of the 1 million most critical open source
-projects judged by their direct dependencies and publish the results in a
-[BigQuery public dataset](https://cloud.google.com/bigquery/public-data).
-
-This data is available in the public BigQuery dataset
-`openssf:scorecardcron.scorecard-v2`. The latest results are available in the
-BigQuery view `openssf:scorecardcron.scorecard-v2_latest`.
-
-You can query the data using [BigQuery Explorer](http://console.cloud.google.com/bigquery) by navigating to Add Data > Star a project by name > 'openssf'.
-For example, you may be interested in how a project's score has changed over time:
-
-```sql
-SELECT date, score FROM `openssf.scorecardcron.scorecard-v2` WHERE repo.name="github.com/ossf/scorecard" ORDER BY date ASC
-```
-
-You can extract the latest results to Google Cloud storage in JSON format using
-the [`bq`](https://cloud.google.com/bigquery/docs/bq-command-line-tool) tool:
+Counts below are re-derived from the HEAD tree, not from prose. The category table is produced by:
 
 ```
-# Get the latest PARTITION_ID
-bq query --nouse_legacy_sql 'SELECT partition_id FROM
-openssf.scorecardcron.INFORMATION_SCHEMA.PARTITIONS WHERE table_name="scorecard-v2"
-AND partition_id!="__NULL__" ORDER BY partition_id DESC
-LIMIT 1'
-
-# Extract to GCS
-bq extract --destination_format=NEWLINE_DELIMITED_JSON
-'openssf:scorecardcron.scorecard-v2$<partition_id>' gs://bucket-name/filename-*.json
-
+git ls-tree -r --name-only HEAD | grep -E '^internal/llmcheat/patterns/[^/]+/detect\.go$' \
+  | while read f; do git show HEAD:"$f" \
+      | grep -oE '"(fabricated-claims|hollow-implementation|test-integrity-violation|generated-artifact-tampering|semantic-web-integrity|determinism-and-provenance-violation|complexity-and-surface-obfuscation|option-space-collapse|governed-execution-integrity)"' \
+      | head -1; done | sort | uniq -c
 ```
 
-The list of projects that are checked is available in the
-[`cron/internal/data/projects.csv`](https://github.com/ossf/scorecard/blob/main/cron/internal/data/projects.csv)
-file in this repository. If you would like us to track more, please feel free to
-send a Pull Request with others. Currently, this list is derived from **projects
-hosted on GitHub ONLY**. We do plan to expand them in near future to account for
-projects hosted on other source control systems.
+| Category (probe under `probes/`) | Detectors |
+| --- | --- |
+| `fabricated-claims` (`llmCheatFabricatedClaims`) | 9 |
+| `hollow-implementation` (`llmCheatHollowImplementation`) | 8 |
+| `test-integrity-violation` (`llmCheatTestIntegrityViolation`) | 10 |
+| `generated-artifact-tampering` (`llmCheatGeneratedArtifactTampering`) | 7 |
+| `semantic-web-integrity` (`llmCheatSemanticWebIntegrity`) | 6 |
+| `determinism-and-provenance-violation` (`llmCheatDeterminismViolation`) | 7 |
+| `complexity-and-surface-obfuscation` (`llmCheatComplexityObfuscation`) | 6 |
+| `option-space-collapse` (`llmCheatOptionSpaceCollapse`) | 4 |
+| `governed-execution-integrity` (`llmCheatGovernedExecutionIntegrity`) | 8 |
+| Total | 65 |
 
-## Using Scorecard
+Total detector packages: `git ls-tree -d --name-only HEAD internal/llmcheat/patterns/ | wc -l` gives 65,
+and each has a `detect_test.go` beside its `detect.go`. The nine probes are listed in
+`probes/entries.go` under `AntiCheat`.
 
-### Scorecard GitHub Action
+### Scan scope
 
-The easiest way to use Scorecard on GitHub projects you own is with the
-[Scorecard GitHub Action](https://github.com/ossf/scorecard-action). The Action
-runs on any repository change and issues alerts that maintainers can view in the
-repository’s Security tab. For more information, see the Scorecard GitHub
-Action
-[installation instructions](https://github.com/ossf/scorecard-action#installation).
+`checks/raw/anti_cheat.go` skips `vendor`, `node_modules`, `.git`, `dist`, `build`, `target`, `.next`,
+`venv`, `.venv`, `__pycache__` and `.claude/worktrees` paths, reads at most 2 MiB of any single file, and
+only scans files whose extension is in `antiCheatScanExtensions` (Go, Python, Rust, TypeScript, JavaScript,
+Elixir, Java, Ruby, Turtle, SPARQL, SHACL, Tera, shell, TOML, YAML, Markdown, text, logs, JSON, JSONL
+and SARIF).
 
-### Scorecard REST API
+A clean result means "no known cheat pattern was found", not "this code is correct". The check only finds
+what it has a pattern for; it complements the supply-chain checks rather than replacing them.
 
-To query pre-calculated scores of OSS projects, use the [REST API](https://api.scorecard.dev).
-Scores calculated from our [weekly scan](#public-data) omit the `CI-Tests`,
-`Contributors`, and `Dependency-Update-Tool` checks due to the API costs 
-associated with running them at scale.
+Real scan timings against several repositories are recorded in [`BENCHMARKS.md`](BENCHMARKS.md).
 
-API results are cached with a CDN (thanks to [Fastly](https://www.fastly.com/) and their [Fast Forward](https://www.fastly.com/fast-forward) program). Results are purged from the CDN when new results are available, but if you notice issues with stale data, please open an issue.
+## Getting started
 
-To enable your project to be available on the REST API, set
-[`publish_results: true`](https://github.com/ossf/scorecard-action/blob/dd5015aaf9688596b0e6d11e7f24fff566aa366b/action.yaml#L35)
-in the Scorecard GitHub Action setting.
+### Prerequisites
 
-Data provided by the REST API is licensed under the [CDLA Permissive 2.0](https://cdla.dev/permissive-2-0).
+Go at the version in `go.mod` (`go 1.25.6`). Upstream supports macOS and Linux; Windows may have issues.
+There is no `Justfile`, `package.json`, `mix.exs` or `pyproject.toml`; the task runner is the `Makefile`.
 
-### Scorecard Badges
+### Build and run locally
 
-Enabling [`publish_results: true`](https://github.com/ossf/scorecard-action/blob/dd5015aaf9688596b0e6d11e7f24fff566aa366b/action.yaml#L35)
-in Scorecard GitHub Actions also allows maintainers to display a Scorecard badge on their repository to show off their
-hard work. This badge also auto-updates for every change made to the repository. See more details on [this OSSF blogpost](https://openssf.org/blog/2022/09/08/show-off-your-security-score-announcing-scorecards-badges/).
-
-To include a badge on your project's repository, simply add the following markdown to your README:
-
-```
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/{owner}/{repo}/badge)](https://scorecard.dev/viewer/?uri=github.com/{owner}/{repo})
-```
-
-### Scorecard Command Line Interface
-
-To run a Scorecard scan on projects you do not own, use the command line
-interface installation option.
-
-#### Prerequisites
-
-Platforms: Currently, Scorecard supports OSX and Linux platforms. If you are
-using a Windows OS you may experience issues. Contributions towards supporting
-Windows are welcome.
-
-Language: You must have GoLang installed to run Scorecard
-(https://golang.org/doc/install)
-
-#### Installation
-
-##### Docker
-
-`scorecard` is available as a Docker container:
+From the module root, `make build-scorecard` builds the `./scorecard` binary (the `scorecard` Makefile
+target, built with `CGO_ENABLED=0`). `BENCHMARKS.md` records the same scan invocation against this
+repository's own tree:
 
 ```shell
-docker pull ghcr.io/ossf/scorecard:latest
+./scorecard --local /path/to/repo --checks Anti-Cheat --format json
 ```
 
-To use a specific scorecard version (e.g., v3.2.1), run:
+`--local`, `--checks` and `--format` are defined in `options/flags.go`; flag validation and the format
+list live in `options/options.go`. Formats are `default`, `json`, `probe`, `sarif`, `raw` and `intoto`;
+`sarif` and `raw` are rejected unless the corresponding feature is enabled through the flags or
+environment variables read in `options/options.go`.
+
+### Run against a hosted repository
+
+Scanning a GitHub or GitLab repository needs an API token. For GitHub set `GITHUB_AUTH_TOKEN`,
+`GITHUB_TOKEN`, `GH_AUTH_TOKEN` or `GH_TOKEN` to a personal access token (upstream suggests the
+`public_repo` scope), or set `GITHUB_APP_KEY_PATH`, `GITHUB_APP_INSTALLATION_ID` and `GITHUB_APP_ID` for a
+GitHub App installation. For GitLab set `GITLAB_AUTH_TOKEN` to a token with `read_api`, `read_user` and
+`read_repository`; for self-hosted GitLab set `GL_HOST`, and for GitHub Enterprise Server set `GH_HOST`.
 
 ```shell
-docker pull ghcr.io/ossf/scorecard:v3.2.1
-```
-
-##### Standalone
-
-To install Scorecard as a standalone:
-
-Visit our latest [release page](https://github.com/ossf/scorecard/releases/latest) and
-download the correct zip file for your operating system.
-
-Add the binary to your `GOPATH/bin` directory (use `go env GOPATH` to identify your directory if necessary).
-
-###### Verifying SLSA provenance for downloaded releases
-
-We generate [SLSA3 signatures](https://slsa.dev) using the OpenSSF's [slsa-framework/slsa-github-generator](https://github.com/slsa-framework/slsa-github-generator) during the release process. To verify a release binary:
-1. Install the verification tool from [slsa-framework/slsa-verifier#installation](https://github.com/slsa-framework/slsa-verifier#installation).
-2. Download the signature file `attestation.intoto.jsonl` from the [GitHub releases page](https://github.com/GoogleContainerTools/jib/releases/latest).
-3. Run the verifier:
-
-```shell
-slsa-verifier -artifact-path <the-zip> -provenance attestation.intoto.jsonl -source github.com/ossf/scorecard -tag <the-tag>
-```
-
-##### Using package managers
-
-Package Manager                                            | Supported Distribution | Command
----------------------------------------------------------- | ---------------------- | -------
-Nix                                                        | NixOS                  | `nix-shell -p nixpkgs.scorecard`
-[AUR helper](https://wiki.archlinux.org/title/AUR_helpers) | Arch Linux             | Use your AUR helper to install `scorecard`
-[Homebrew](https://brew.sh/)                               | macOS or Linux         | `brew install scorecard`
-
-#### Authentication
-
-GitHub imposes [api rate limits](https://developer.github.com/v3/#rate-limiting)
-on unauthenticated requests. To avoid these limits, you must authenticate your
-requests before running Scorecard. There are two ways to authenticate your
-requests: either create a GitHub personal access token, or create a GitHub App
-Installation.
-
--   [Create a classic GitHub personal access token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/creating-a-personal-access-token#creating-a-personal-access-token-classic).
-    When creating the personal access token, we suggest you choose the
-    `public_repo` scope. Set the token in an environment variable called
-    `GITHUB_AUTH_TOKEN`, `GITHUB_TOKEN`, `GH_AUTH_TOKEN` or `GH_TOKEN` using the
-    commands below according to your platform.
-
-```shell
-# For posix platforms, e.g. linux, mac:
 export GITHUB_AUTH_TOKEN=<your access token>
-# Multiple tokens can be provided separated by comma to be utilized
-# in a round robin fashion.
-export GITHUB_AUTH_TOKEN=<your access token1>,<your access token2>
-
-# For windows:
-set GITHUB_AUTH_TOKEN=<your access token>
-set GITHUB_AUTH_TOKEN=<your access token1>,<your access token2>
+./scorecard --repo=github.com/<owner>/<repo> --checks Anti-Cheat --show-details
+./scorecard --repo=github.com/<owner>/<repo>            # every default check
 ```
 
-OR
+`--show-details` prints why a check fails and `--show-annotations` prints maintainer annotations (see
+[`config/README.md`](config/README.md)).
 
--   [Create a GitHub App Installation](https://docs.github.com/en/developers/apps/building-github-apps/creating-a-github-app)
-    for higher rate-limit quotas. If you have an installed GitHub App and key
-    file, you can use the three environment variables below, following the
-    commands (`set` or `export`) shown above for your platform.
+### Makefile targets
 
-```
-GITHUB_APP_KEY_PATH=<path to the key file on disk>
-GITHUB_APP_INSTALLATION_ID=<installation id>
-GITHUB_APP_ID=<app id>
-```
+Targets named below are read from the `Makefile` at HEAD:
 
-These variables can be obtained from the GitHub
-[developer settings](https://github.com/settings/apps) page.
+| Target | Purpose |
+| --- | --- |
+| `make build-scorecard` | Build the `scorecard` CLI binary |
+| `make all` | Run build, test and verify |
+| `make check-linter` | Install and run the Go linter |
+| `make generate-docs` | Regenerate `docs/checks.md` from `docs/checks/internal/checks.yaml` and `docs/probes.md` from probe `def.yml` files |
+| `make scorecard-docker` | Build the CLI Docker image from the local `Dockerfile` |
 
-#### Basic Usage
+### Tests
 
-##### Using repository URL
+`.github/workflows/anti-cheat-chicago.yml` runs on every push and pull request to `main` and is the
+check's CI gate. With the test cache cleared and `-count=1`, it runs the tests under
+`./internal/llmcheat/patterns/...` and `TestAntiCheat` in `./checks/raw`, then vets
+`./internal/llmcheat/...`; the exact commands are in that workflow file.
 
-Scorecard can run using just one argument, the URL of the target repo:
+## Upstream Scorecard usage
 
-```shell
-scorecard --repo=github.com/ossf-tests/scorecard-check-branch-protection-e2e
-```
-```shell
-Starting [CII-Best-Practices]
-Starting [Fuzzing]
-Starting [Pinned-Dependencies]
-Starting [CI-Tests]
-Starting [Maintained]
-Starting [Packaging]
-Starting [SAST]
-Starting [Dependency-Update-Tool]
-Starting [Token-Permissions]
-Starting [Security-Policy]
-Starting [Signed-Releases]
-Starting [Binary-Artifacts]
-Starting [Branch-Protection]
-Starting [Code-Review]
-Starting [Contributors]
-Starting [Vulnerabilities]
-Finished [CI-Tests]
-Finished [Maintained]
-Finished [Packaging]
-Finished [SAST]
-Finished [Signed-Releases]
-Finished [Binary-Artifacts]
-Finished [Branch-Protection]
-Finished [Code-Review]
-Finished [Contributors]
-Finished [Dependency-Update-Tool]
-Finished [Token-Permissions]
-Finished [Security-Policy]
-Finished [Vulnerabilities]
-Finished [CII-Best-Practices]
-Finished [Fuzzing]
-Finished [Pinned-Dependencies]
+These are upstream's interfaces, inherited unchanged. Their servers, datasets and images are run by the
+OpenSSF, not by this fork.
 
-RESULTS
--------
-Aggregate score: 7.9 / 10
+- **GitHub Action**: [`ossf/scorecard-action`](https://github.com/ossf/scorecard-action) runs Scorecard on
+  repository changes and reports into the Security tab. Setting `publish_results: true` also makes the
+  project's results available on the REST API and lets the repository display a Scorecard badge.
+- **REST API and web viewer**: <https://api.scorecard.dev> and <https://scorecard.dev/viewer/?uri=> serve
+  upstream's weekly scan results. That scan omits `CI-Tests`, `Contributors` and `Dependency-Update-Tool`.
+- **Public dataset**: results are published to the BigQuery public dataset
+  `openssf:scorecardcron.scorecard-v2` (latest view `scorecard-v2_latest`). The scanned project list is
+  `cron/internal/data/projects.csv`.
+- **Scorecard for GitLab, GitHub Enterprise Server and package ecosystems**: see the `--repo`,
+  `--npm`, `--pypi`, `--rubygems` and `--nuget` flags in `options/flags.go`.
 
-Check scores:
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-|  SCORE  |          NAME          |             REASON             |                         DOCUMENTATION/REMEDIATION                         |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-| 10 / 10 | Binary-Artifacts       | no binaries found in the repo  | github.com/ossf/scorecard/blob/main/docs/checks.md#binary-artifacts       |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-| 9 / 10  | Branch-Protection      | branch protection is not       | github.com/ossf/scorecard/blob/main/docs/checks.md#branch-protection      |
-|         |                        | maximal on development and all |                                                                           |
-|         |                        | release branches               |                                                                           |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-| ?       | CI-Tests               | no pull request found          | github.com/ossf/scorecard/blob/main/docs/checks.md#ci-tests               |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-| 0 / 10  | CII-Best-Practices     | no badge found                 | github.com/ossf/scorecard/blob/main/docs/checks.md#cii-best-practices     |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-| 10 / 10 | Code-Review            | branch protection for default  | github.com/ossf/scorecard/blob/main/docs/checks.md#code-review            |
-|         |                        | branch is enabled              |                                                                           |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-| 0 / 10  | Contributors           | 0 different companies found -- | github.com/ossf/scorecard/blob/main/docs/checks.md#contributors           |
-|         |                        | score normalized to 0          |                                                                           |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-| 0 / 10  | Dependency-Update-Tool | no update tool detected        | github.com/ossf/scorecard/blob/main/docs/checks.md#dependency-update-tool |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-| 0 / 10  | Fuzzing                | project is not fuzzed in       | github.com/ossf/scorecard/blob/main/docs/checks.md#fuzzing                |
-|         |                        | OSS-Fuzz                       |                                                                           |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-| 1 / 10  | Maintained             | 2 commit(s) found in the last  | github.com/ossf/scorecard/blob/main/docs/checks.md#maintained             |
-|         |                        | 90 days -- score normalized to |                                                                           |
-|         |                        | 1                              |                                                                           |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-| ?       | Packaging              | no published package detected  | github.com/ossf/scorecard/blob/main/docs/checks.md#packaging              |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-| 8 / 10  | Pinned-Dependencies    | unpinned dependencies detected | github.com/ossf/scorecard/blob/main/docs/checks.md#pinned-dependencies    |
-|         |                        | -- score normalized to 8       |                                                                           |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-| 0 / 10  | SAST                   | no SAST tool detected          | github.com/ossf/scorecard/blob/main/docs/checks.md#sast                   |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-| 0 / 10  | Security-Policy        | security policy file not       | github.com/ossf/scorecard/blob/main/docs/checks.md#security-policy        |
-|         |                        | detected                       |                                                                           |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-| ?       | Signed-Releases        | no releases found              | github.com/ossf/scorecard/blob/main/docs/checks.md#signed-releases        |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-| 10 / 10 | Token-Permissions      | tokens are read-only in GitHub | github.com/ossf/scorecard/blob/main/docs/checks.md#token-permissions      |
-|         |                        | workflows                      |                                                                           |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-| 10 / 10 | Vulnerabilities        | no vulnerabilities detected    | github.com/ossf/scorecard/blob/main/docs/checks.md#vulnerabilities        |
-|---------|------------------------|--------------------------------|---------------------------------------------------------------------------|
-```
+## Repository layout
 
-###### Docker
+| Path | Purpose |
+| --- | --- |
+| `main.go`, `cmd/`, `options/` | CLI entry point, cobra commands and flags |
+| `checks/` | One file per check plus `checks/raw/` (data collection), `checks/evaluation/` (scoring) |
+| `probes/` | Composable probe units (`def.yml`, `impl.go`, `impl_test.go`), `probes/zrunner`, `probes/README.md` |
+| `internal/llmcheat/` | Anti-Cheat pattern interface and the 65 detector packages |
+| `clients/` | GitHub, GitLab, Azure DevOps and local-directory repo clients |
+| `finding/`, `policy/`, `remediation/`, `stats/` | Findings model, policy evaluation, remediation text, metrics |
+| `attestor/`, `cron/`, `e2e/`, `utests/` | Upstream attestor, scheduled-scan workers, end-to-end and unit tests |
+| `docs/` | `checks.md`, `probes.md`, `faq.md`, `repositories.md`, design notes, `jira/` working notes |
+| `openspec/` | Upstream change proposals (`osps-baseline-conformance`) |
 
-The `GITHUB_AUTH_TOKEN` has to be set to a valid [token](#Authentication)
+## Contributing
 
-```shell
-docker run -e GITHUB_AUTH_TOKEN=token ghcr.io/ossf/scorecard:latest --show-details --repo=https://github.com/ossf/scorecard
-```
+Upstream's [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) and
+[`SECURITY.md`](SECURITY.md) apply. [`checks/write.md`](checks/write.md) explains how a check is laid
+out: `registerCheck`, logging with `checker.DetailLogger`, a scoring result, unit and e2e tests, and an
+entry in `docs/checks/internal/checks.yaml`. Probe layout (`def.yml`, `impl.go`, `impl_test.go`) is
+described in `probes/README.md`. `internal/llmcheat/patterns/all.go` notes that new detector packages
+must be blank-imported there or their `init()` never runs. `docs/checks.md` is generated from
+`docs/checks/internal/checks.yaml` via `make generate-docs`; `checks.yaml` is the hand-edited source of
+truth (its header: "This is the source of truth for all check descriptions").
 
-To use a specific scorecard version (e.g., v3.2.1), run:
+## Repository status
 
-```shell
-docker run -e GITHUB_AUTH_TOKEN=token ghcr.io/ossf/scorecard:v3.2.1 --show-details --repo=https://github.com/ossf/scorecard
-```
+Facts below are read from the HEAD tree of `https://github.com/seanchatmangpt/anti-cheat-scorecard.git`
+on 2026-12-08. Every count is re-derived with the command shown beneath the table.
 
-##### Showing Detailed Results
+| Field | Value |
+| --- | --- |
+| As-of commit | `26dc685` (`26dc6857ec`) |
+| Branch | `main` |
+| Primary language | Go (751 `.go` files, the most of any extension; 127,621 non-testdata lines) |
+| Active source lines | 127,621 Go lines (59,141 non-test + 68,480 `_test.go`), excluding `testdata/` |
+| Last commit | 2026-12-05 (`chore: preserve in-flight work (sweep 2026-12-05)`) |
+| Status | active |
+| Evidence | HEAD commit is three days before this draft; the Anti-Cheat subtree last changed 2026-09-29 (`d783165`) |
 
-For more details about why a check fails, use the `--show-details` option:
+Commands (run against the repository; counts are from HEAD blobs, not the working tree). The fourth
+command counts Go lines at HEAD while excluding `testdata/` directories; for the non-test figure, add a
+`grep -v '_test\.go$'` before the `while` loop. The `.go` file count (751, ahead of `.yaml` at 182 and
+`.yml` at 103) comes from the per-extension command at the end of the block. `.csv` files total 1,331,494 lines,
+1,310,428 of them in `cron/internal/data/projects.csv` (the same loop with `grep -E '\.csv$'`), so Go
+leads by file count, not by raw line count:
 
 ```
-./scorecard --repo=github.com/ossf-tests/scorecard-check-branch-protection-e2e --checks Branch-Protection --show-details
-```
-```shell
-Starting [Pinned-Dependencies]
-Finished [Pinned-Dependencies]
-
-RESULTS
--------
-|---------|------------------------|--------------------------------|--------------------------------|---------------------------------------------------------------------------|
-|  SCORE  |          NAME          |             REASON             |            DETAILS             |                         DOCUMENTATION/REMEDIATION                         |
-|---------|------------------------|--------------------------------|--------------------------------|---------------------------------------------------------------------------|
-| 9 / 10  | Branch-Protection      | branch protection is not       | Info: 'force pushes' disabled  | github.com/ossf/scorecard/blob/main/docs/checks.md#branch-protection      |
-|         |                        | maximal on development and all | on branch 'main' Info: 'allow  |                                                                           |
-|         |                        | release branches               | deletion' disabled on branch   |                                                                           |
-|         |                        |                                | 'main' Info: linear history    |                                                                           |
-|         |                        |                                | enabled on branch 'main' Info: |                                                                           |
-|         |                        |                                | strict status check enabled    |                                                                           |
-|         |                        |                                | on branch 'main' Warn: status  |                                                                           |
-|         |                        |                                | checks for merging have no     |                                                                           |
-|         |                        |                                | specific status to check on    |                                                                           |
-|         |                        |                                | branch 'main' Info: number     |                                                                           |
-|         |                        |                                | of required reviewers is 2     |                                                                           |
-|         |                        |                                | on branch 'main' Info: Stale   |                                                                           |
-|         |                        |                                | review dismissal enabled on    |                                                                           |
-|         |                        |                                | branch 'main' Info: Owner      |                                                                           |
-|         |                        |                                | review required on branch      |                                                                           |
-|         |                        |                                | 'main' Info: 'administrator'   |                                                                           |
-|         |                        |                                | PRs need reviews before being  |                                                                           |
-|         |                        |                                | merged on branch 'main'        |                                                                           |
-|---------|------------------------|--------------------------------|--------------------------------|---------------------------------------------------------------------------|
+git -C <repo> rev-parse HEAD && git -C <repo> rev-parse --abbrev-ref HEAD
+git -C <repo> log -1 --format='%h %cI %s'
+git -C <repo> log -1 --format='%h %cI %s' -- internal/llmcheat checks/anti_cheat.go checks/raw/anti_cheat.go
+git -C <repo> ls-tree -r --name-only HEAD | grep -E '\.go$' | grep -v '/testdata/' \
+  | while read f; do git -C <repo> show HEAD:"$f" | wc -l; done | awk '{s+=$1} END{print s}'
+git -C <repo> ls-tree -r --name-only HEAD | awk -F/ '{print $NF}' | awk -F. 'NF>1{print $NF}' \
+  | sort | uniq -c | sort -rn | head -3
 ```
 
-##### Showing Maintainers Annotations
-
-**Maintainer Annotations** let maintainers add context to display alongside Scorecard check results. Annotations can provide users additional information when Scorecard has an incomplete assessment of a project's security practices. To see the maintainers annotations for each check, use the `--show-annotations` option.
-
-For more information on available annotations or how to make annotations, see [the configuration doc](config/README.md).
-
-##### Using a GitLab Repository
-
-To run Scorecard on a GitLab repository, you must create a [GitLab Access Token](https://gitlab.com/-/profile/personal_access_tokens) with the following permissions:
-
-- `read_api`
-- `read_user`
-- `read_repository`
-
-You can run Scorecard on a GitLab repository by setting the `GITLAB_AUTH_TOKEN` environment variable:
-
-```bash
-export GITLAB_AUTH_TOKEN=glpat-xxxx
-
-scorecard --repo gitlab.com/<org>/<project>/<subproject>
-```
-
-For an example of using Scorecard in GitLab CI/CD, see [here](https://gitlab.com/ossf-test/scorecard-pipeline-example).
-
-###### Self Hosted Editions
-While we focus on GitLab.com support, Scorecard also works with self-hosted GitLab installations.
-If your platform is hosted at a subdomain (e.g. `gitlab.foo.com`), Scorecard should work out of the box.
-If your platform is hosted at some slug (e.g. `foo.com/bar/`), you will need to set the `GL_HOST` environment variable.
-
-```bash
-export GITLAB_AUTH_TOKEN=glpat-xxxx
-export GL_HOST=foo.com/bar
-scorecard --repo foo.com/bar/<org>/<project>
-```
-
-##### Using GitHub Enterprise Server (GHES) based Repository
-
-To use a GitHub Enterprise host `github.corp.com`, use the `GH_HOST` environment variable.
-
-```shell
-# Set the GitHub Enterprise host without https prefix or slash with relevant authentication token
-export GH_HOST=github.corp.com
-export GITHUB_AUTH_TOKEN=token
-
-scorecard --repo=github.corp.com/org/repo
-# OR without github host url
-scorecard --repo=org/repo
-```
-
-##### Using a Package manager
-
-For projects in the `--npm`, `--pypi`, `--rubygems`, or `--nuget` ecosystems, you have the
-option to run Scorecard using a package manager. Provide the package name to
-run the checks on the corresponding GitHub source code.
-
-For example, `--npm=angular`.
-
-Note: The package ecosystem flags are to find a GitHub repo only. 
-These flags do not change the final evaluation for the checks. 
-
-Additionally, the flags cannot be used with `--repo`.
-
-##### Running specific checks
-
-To run only specific check(s), add the `--checks` argument with a list of check
-names.
-
-For example, `--checks=CI-Tests,Code-Review`.
-
-##### Formatting Results
-
-The currently supported formats are `default` (text) and `json`.
-
-These may be specified with the `--format` flag. For example, `--format=json`.
-
-
-
-## Checks
-
-### Scorecard Checks
-
-The following checks are all run against the target project by default:
-
-Name        | Description                               | Risk Level | Token Required  | GitLab Support | Note
------------ | ----------------------------------------- | ---------- | --------------- | -------------- | --- |
-[Binary-Artifacts](docs/checks.md#binary-artifacts)             | Is the project free of checked-in binaries?     | High               | PAT, GITHUB_TOKEN   | Supported |
-[Branch-Protection](docs/checks.md#branch-protection)           | Does the project use [Branch Protection](https://docs.github.com/en/free-pro-team@latest/github/administering-a-repository/about-protected-branches) ?                                                                                                                                                                       | High | PAT (`repo` or `repo> public_repo`), GITHUB_TOKEN    | Supported (see notes) | certain settings are only supported with a maintainer PAT
-[CI-Tests](docs/checks.md#ci-tests)                             | Does the project run tests in CI, e.g. [GitHub Actions](https://docs.github.com/en/free-pro-team@latest/actions), [Prow](https://github.com/kubernetes/test-infra/tree/master/prow)?                                                                                                                                         | Low | PAT, GITHUB_TOKEN   | Supported
-[CII-Best-Practices](docs/checks.md#cii-best-practices)         | Has the project earned an [OpenSSF (formerly CII) Best Practices Badge](https://www.bestpractices.dev) at the passing, silver, or gold level?                                                                                                                                                                 | Low  | PAT, GITHUB_TOKEN   | Validating |
-[Code-Review](docs/checks.md#code-review)                       | Does the project practice code review before code is merged?                                                                                                                                                                                                                                                                 | High | PAT, GITHUB_TOKEN   | Supported |
-[Contributors](docs/checks.md#contributors)                     | Does the project have contributors from at least two different organizations?                                                                                                                                                                                                                                                | Low | PAT, GITHUB_TOKEN   | Validating |
-[Dangerous-Workflow](docs/checks.md#dangerous-workflow)         | Does the project avoid dangerous coding patterns in GitHub Action workflows?                                                                                                                                                                                                                                                 | Critical | PAT, GITHUB_TOKEN   | Unsupported |
-[Dependency-Update-Tool](docs/checks.md#dependency-update-tool) | Does the project use tools to help update its dependencies?                                                                                                                                                                                                                                                                  | High | PAT, GITHUB_TOKEN   | Supported |
-[Fuzzing](docs/checks.md#fuzzing)                               | Does the project use fuzzing tools, e.g. [OSS-Fuzz](https://github.com/google/oss-fuzz), [QuickCheck](https://hackage.haskell.org/package/QuickCheck) or [fast-check](https://fast-check.dev/)?                                                                                                                                                                                                                                     | Medium | PAT, GITHUB_TOKEN   | Validating
-[License](docs/checks.md#license)                               | Does the project declare a license?                                                                                                                                                                                                                                                                                          | Low | PAT, GITHUB_TOKEN   | Validating |
-[Maintained](docs/checks.md#maintained)                         | Is the project at least 90 days old, and maintained?                                                                                                                                                                                                                                                                                                   | High | PAT, GITHUB_TOKEN   | Validating |
-[Pinned-Dependencies](docs/checks.md#pinned-dependencies)       | Does the project declare and pin [dependencies](https://docs.github.com/en/free-pro-team@latest/github/visualizing-repository-data-with-graphs/about-the-dependency-graph#supported-package-ecosystems)?                                                                                                                     | Medium | PAT, GITHUB_TOKEN   | Validating |
-[Packaging](docs/checks.md#packaging)                           | Does the project build and publish official packages from CI/CD, e.g. [GitHub Publishing](https://docs.github.com/en/free-pro-team@latest/actions/guides/about-packaging-with-github-actions#workflows-for-publishing-packages) ?                                                                                            | Medium | PAT, GITHUB_TOKEN   | Validating |
-[SAST](docs/checks.md#sast)                                     | Does the project use static code analysis tools, e.g. [CodeQL](https://docs.github.com/en/free-pro-team@latest/github/finding-security-vulnerabilities-and-errors-in-your-code/enabling-code-scanning-for-a-repository#enabling-code-scanning-using-actions), [LGTM (deprecated)](https://lgtm.com), [SonarCloud](https://sonarcloud.io)? | Medium | PAT, GITHUB_TOKEN   | Unsupported |
-[Security-Policy](docs/checks.md#security-policy)               | Does the project contain a [security policy](https://docs.github.com/en/free-pro-team@latest/github/managing-security-vulnerabilities/adding-a-security-policy-to-your-repository)?                                                                                                                                          | Medium | PAT, GITHUB_TOKEN   | Validating |
-[Signed-Releases](docs/checks.md#signed-releases)               | Does the project cryptographically [sign releases](https://wiki.debian.org/Creating%20signed%20GitHub%20releases)?                                                                                                                                                                                                           | High | PAT, GITHUB_TOKEN   | Validating |
-[Token-Permissions](docs/checks.md#token-permissions)           | Does the project declare GitHub workflow tokens as [read only](https://docs.github.com/en/actions/reference/authentication-in-a-workflow)?                                                                                                                                                                                   | High | PAT, GITHUB_TOKEN   | Unsupported |
-[Vulnerabilities](docs/checks.md#vulnerabilities)               | Does the project have unfixed vulnerabilities? Uses the [OSV service](https://osv.dev).                                                                                                                                                                                                                                      | High | PAT, GITHUB_TOKEN   | Validating |
-[Webhooks](docs/checks.md#webhooks)                             | Does the webhook defined in the repository have a token configured to authenticate the origins of requests?                                                                                                                                                                                                                                      | Critical | maintainer PAT (`admin: repo_hook` or `admin> read:repo_hook` [doc](https://docs.github.com/en/rest/webhooks/repo-config#get-a-webhook-configuration-for-a-repository)  |  | EXPERIMENTAL
-
-### Detailed Checks Documentation
-
-To see detailed information about each check, its scoring criteria, and
-remediation steps, check out the [checks documentation page](docs/checks.md).
-
-### Beginner's Guide to Scorecard Checks
-
-For a guide to the checks you should use when getting started, see the [beginner's guide to scorecard checks](docs/beginner-checks.md).
-
-## Other Important Recommendations
-
-### Two-factor Authentication (2FA)
-
-[Two-factor Authentication (2FA)](https://docs.github.com/en/authentication/securing-your-account-with-two-factor-authentication-2fa/about-two-factor-authentication) adds an extra layer of security when logging into websites or apps. 2FA protects your account if your password is compromised by requiring a second form of authentication, such as codes sent via SMS or authentication app, or touching a physical security key.
-
-We strongly recommend that you enable 2FA on any important accounts where it is available. 2FA is not a Scorecard check because GitHub and GitLab do not make that data about user accounts public. Arguably, this data should always remain private, since accounts without 2FA are so vulnerable to attack.
-
-Though it is not an official check, we urge all project maintainers to enable 2FA to protect their projects from compromise.
-
-#### Enabling 2FA
-
-##### For users
-
-Follow the steps described at [Configuring two-factor authentication](https://docs.github.com/en/authentication/securing-your-account-with-two-factor-authentication-2fa/configuring-two-factor-authentication)
-
-If possible, use either:
-
-- physical security key (preferred), such as Titan or Yubikey
-- recovery codes, stored in an access protected and encrypted vault
-
-As a last option, use SMS. Beware: 2FA using SMS is vulnerable to [SIM swap attack](https://en.wikipedia.org/wiki/SIM_swap_scam).
-
-##### For an organization
-
-1. [Prepare to require 2FA in your organization](https://docs.github.com/en/organizations/keeping-your-organization-secure/managing-two-factor-authentication-for-your-organization/preparing-to-require-two-factor-authentication-in-your-organization)
-2. [Require 2FA in your organization](https://docs.github.com/en/organizations/keeping-your-organization-secure/managing-two-factor-authentication-for-your-organization/requiring-two-factor-authentication-in-your-organization)
-
-## Scoring
-
-### Aggregate Score
-Each individual check returns a score of 0 to 10, with 10 representing the best
-possible score. Scorecard also produces an aggregate score, which is a
-weight-based average of the individual checks weighted by risk.
-
-*   “Critical” risk checks are weighted at 10
-*   “High” risk checks are weighted at 7.5
-*   “Medium” risk checks are weighted at 5
-*   “Low” risk checks are weighted at 2.5
-
-See the [list of current Scorecard checks](#scorecard-checks) for each check's
-risk level.
-
-## Contribute
-
-### Report Problems
-
-If you have what looks like a bug, please use the
-[GitHub issue tracking system.](https://github.com/ossf/scorecard/issues) Before
-you file an issue, please search existing issues to see if your issue is already
-covered.
-
-### Contribute to Scorecard
-
-Before contributing, please follow our [Code of Conduct](CODE_OF_CONDUCT.md).
-
-See the [Contributing](CONTRIBUTING.md) documentation for guidance on how to
-contribute to the project.
-
-### Adding a Scorecard Check
-
-If you'd like to add a check, please see guidance [here](checks/write.md).
-
-### Connect with the Scorecard Community
-
-If you want to get involved in the Scorecard community or have ideas you'd like
-to chat about, we discuss this project in the
-[OSSF Best Practices Working Group](https://github.com/ossf/wg-best-practices-os-developers)
-meetings.
-
-Artifact                      | Link
------------------------------ | ----
-Scorecard Dev Forum           | [ossf-scorecard-dev@](https://groups.google.com/g/ossf-scorecard-dev)
-Scorecard Announcements Forum | [ossf-scorecard-announce@](https://groups.google.com/g/ossf-scorecard-announce)
-Community Meeting VC          | [Link to z o o m meeting](https://zoom-lfx.platform.linuxfoundation.org/meeting/95007214146?password=250040c3-80c0-48c4-80c1-07a373116d54)
-Community Meeting Calendar    | **_APAC-friendly_** Biweekly on Thursdays at 1:00-2:00 PM Pacific ([OSSF Public Calendar](https://calendar.google.com/calendar/u/0/embed?height=600&wkst=1&bgcolor=%238E24AA&showTitle=1&mode=WEEK&showCalendars=0&showTabs=1&showPrint=0&title=OpenSSF+Community+Calendar&src=czYzdm9lZmhwNWk5cGZsdGI1cTY3bmdwZXNAZ3JvdXAuY2FsZW5kYXIuZ29vZ2xlLmNvbQ&color=%238E24AA)) <br>Video Call: [LFX Zoom](https://zoom-lfx.platform.linuxfoundation.org/meeting/95007214146?password=250040c3-80c0-48c4-80c1-07a373116d54) <br> **_EMEA-friendly_** Every 4 Mondays at 7:00-8:00 AM Pacific ([OSSF Public Calendar](https://calendar.google.com/calendar/u/0/embed?height=600&wkst=1&bgcolor=%238E24AA&showTitle=1&mode=WEEK&showCalendars=0&showTabs=1&showPrint=0&title=OpenSSF+Community+Calendar&src=czYzdm9lZmhwNWk5cGZsdGI1cTY3bmdwZXNAZ3JvdXAuY2FsZW5kYXIuZ29vZ2xlLmNvbQ&color=%238E24AA)) <br> Video Call: [LFX Zoom](https://zoom-lfx.platform.linuxfoundation.org/meeting/93377638314?password=d53af562-d908-4100-8ae1-52686756cc5d)
-Meeting Notes                 | [Notes](https://docs.google.com/document/d/1b6d3CVJLsl7YnTE7ZaZQHdkdYIvuOQ8rzAmvVdypOWM/edit?usp=sharing)
-Slack Channel                 | [#scorecard](https://slack.openssf.org/#scorecard)
-
-__Maintainers__ are listed in the [CODEOWNERS file](.github/CODEOWNERS).
-
-### Report a Security Issue
-
-To report a security issue, please follow instructions [here](SECURITY.md).
-
-### Join the Scorecard Project Meeting
-
-#### Zoom
-
-**_APAC-friendly_** Biweekly on Thursdays at 1:00-2:00 PM Pacific ([OSSF Public Calendar](https://calendar.google.com/calendar/u/0/embed?height=600&wkst=1&bgcolor=%238E24AA&showTitle=1&mode=WEEK&showCalendars=0&showTabs=1&showPrint=0&title=OpenSSF+Community+Calendar&src=czYzdm9lZmhwNWk5cGZsdGI1cTY3bmdwZXNAZ3JvdXAuY2FsZW5kYXIuZ29vZ2xlLmNvbQ&color=%238E24AA)) 
-
-Video Call: [LFX z o o m](https://zoom-lfx.platform.linuxfoundation.org/meeting/95007214146?password=250040c3-80c0-48c4-80c1-07a373116d54)   
-
-**_EMEA-friendly_** Every 4 Mondays at 7:00-8:00 AM Pacific ([OSSF Public Calendar](https://calendar.google.com/calendar/u/0/embed?height=600&wkst=1&bgcolor=%238E24AA&showTitle=1&mode=WEEK&showCalendars=0&showTabs=1&showPrint=0&title=OpenSSF+Community+Calendar&src=czYzdm9lZmhwNWk5cGZsdGI1cTY3bmdwZXNAZ3JvdXAuY2FsZW5kYXIuZ29vZ2xlLmNvbQ&color=%238E24AA))
-
-Video Call: [LFX z o o m](https://zoom-lfx.platform.linuxfoundation.org/meeting/93377638314?password=d53af562-d908-4100-8ae1-52686756cc5d)   
-
-#### Agenda
-
-You can see the [agenda and meeting notes here](https://docs.google.com/document/d/1b6d3CVJLsl7YnTE7ZaZQHdkdYIvuOQ8rzAmvVdypOWM/edit?usp=sharing).
-
-
-## Stargazers over time
-
-[![Stargazers over time](https://starchart.cc/ossf/scorecard.svg)](https://starchart.cc/ossf/scorecard)
-
-
-## FAQ
-
-### FAQ
-
-See the [FAQ](docs/faq.md) for answers to Frequently Asked Questions about Scorecard.
+History: 148 commits on `main` (`git rev-list --count HEAD`); the Anti-Cheat scaffold landed 2026-08-29
+(`cdd9c17`), and the README was last changed the same day (`5271351`). Two commits since 2026-09-08 touch
+the Anti-Cheat subtree (`git log --since='2026-09-08' --oneline -- internal/llmcheat checks/anti_cheat.go
+checks/raw/anti_cheat.go`).
