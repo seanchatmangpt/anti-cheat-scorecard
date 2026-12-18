@@ -277,6 +277,12 @@ func (r *Result) AsString(writer io.Writer, checkDocs docChecks.Doc, opt *AsStri
 //nolint:gocognit,gocyclo // nothing better to do right now
 func assignRawData(probeCheckName string, request *checker.CheckRequest, ret *Result) error {
 	switch probeCheckName {
+	case checks.CheckAntiCheat:
+		rawData, err := raw.AntiCheat(request)
+		if err != nil {
+			return sce.WithMessage(sce.ErrScorecardInternal, err.Error())
+		}
+		ret.RawResults.AntiCheatResults = rawData
 	case checks.CheckBinaryArtifacts:
 		rawData, err := raw.BinaryArtifacts(request)
 		if err != nil {

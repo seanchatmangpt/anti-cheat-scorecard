@@ -26,8 +26,9 @@ import (
 
 type antiCheatTestRepo struct {
 	clients.RepoClient
-	files map[string][]byte
-	errs  map[string]error
+	files    map[string][]byte
+	errs     map[string]error
+	openErrs map[string]error
 }
 
 func (r *antiCheatTestRepo) ListFiles(pred func(string) (bool, error)) ([]string, error) {
@@ -50,6 +51,15 @@ func (r *antiCheatTestRepo) ListFiles(pred func(string) (bool, error)) ([]string
 			out = append(out, p)
 		}
 	}
+	for p := range r.openErrs {
+		ok, err := pred(p)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out = append(out, p)
+		}
+	}
 	return out, nil
 }
 
@@ -61,6 +71,9 @@ func (f failingReadCloser) Read([]byte) (int, error) { return 0, f.err }
 func (f failingReadCloser) Close() error             { return nil }
 
 func (r *antiCheatTestRepo) GetFileReader(filename string) (io.ReadCloser, error) {
+	if err, ok := r.openErrs[filename]; ok {
+		return nil, err
+	}
 	if err, ok := r.errs[filename]; ok {
 		return failingReadCloser{err: err}, nil
 	}
@@ -81,6 +94,9 @@ func TestAntiCheat_TruncationAndReadErrorSurfaced(t *testing.T) {
 		errs: map[string]error{
 			"docs/broken.txt": errors.New("simulated read failure"),
 		},
+		openErrs: map[string]error{
+			"docs/unopenable.txt": errors.New("simulated open failure"),
+		},
 	}
 
 	data, err := AntiCheat(&checker.CheckRequest{RepoClient: repo})
@@ -88,7 +104,7 @@ func TestAntiCheat_TruncationAndReadErrorSurfaced(t *testing.T) {
 		t.Fatalf("AntiCheat returned unexpected error: %v", err)
 	}
 
-	var sawTruncated, sawReadErr bool
+	var sawTruncated, sawReadErr, sawOpenErr, sawBinarySkip bool
 	for _, m := range data.Matches {
 		switch m.Path {
 		case "docs/exact.txt":
@@ -99,6 +115,9 @@ func TestAntiCheat_TruncationAndReadErrorSurfaced(t *testing.T) {
 			if m.PatternID == "scan-file-truncated" {
 				t.Errorf("binary file falsely flagged as truncated: %+v", m)
 			}
+			if m.PatternID == "scan-file-skipped-binary" && m.Category == "governed-execution-integrity" && m.Severity == "low" {
+				sawBinarySkip = true
+			}
 		case "docs/huge.txt":
 			if m.PatternID == "scan-file-truncated" && m.Category == "governed-execution-integrity" {
 				sawTruncated = true
@@ -107,6 +126,10 @@ func TestAntiCheat_TruncationAndReadErrorSurfaced(t *testing.T) {
 			if m.PatternID == "scan-file-read-error" && m.Category == "governed-execution-integrity" {
 				sawReadErr = true
 			}
+		case "docs/unopenable.txt":
+			if m.PatternID == "scan-file-read-error" && m.Category == "governed-execution-integrity" && m.Severity == "low" {
+				sawOpenErr = true
+			}
 		}
 	}
 	if !sawTruncated {
@@ -114,6 +137,12 @@ func TestAntiCheat_TruncationAndReadErrorSurfaced(t *testing.T) {
 	}
 	if !sawReadErr {
 		t.Errorf("expected scan-file-read-error match for docs/broken.txt, got %+v", data.Matches)
+	}
+	if !sawOpenErr {
+		t.Errorf("expected scan-file-read-error match for docs/unopenable.txt, got %+v", data.Matches)
+	}
+	if !sawBinarySkip {
+		t.Errorf("expected scan-file-skipped-binary match for docs/binary.txt, got %+v", data.Matches)
 	}
 }
 
@@ -138,13 +167,36 @@ func TestAntiCheatScansChicagoEvidenceFormats(t *testing.T) {
 }
 
 func TestAntiCheatStillRejectsBuildAndVendorNoise(t *testing.T) {
-	for _, path := range []string{"vendor/fake.json", "target/receipt.jsonl", "node_modules/fake.js"} {
+	for _, path := range []string{
+		"vendor/fake.json",
+		"target/receipt.jsonl",
+		"build/output.go",
+		"dist/bundle.js",
+		"node_modules/fake.js",
+		"packages/app/_build/dev.ex",
+		"packages/app/deps/dep.ex",
+		"sub/.git/config.yml",
+		"sub/.claude/worktrees/w1/check.go",
+	} {
 		got, err := shouldScanForAntiCheat(path)
 		if err != nil {
 			t.Fatalf("shouldScanForAntiCheat(%q): %v", path, err)
 		}
 		if got {
 			t.Errorf("non-subject build/vendor path unexpectedly admitted: %s", path)
+		}
+	}
+	for _, path := range []string{
+		"src/target/check.ex",
+		"app/build/bench.exs",
+		"lib/dist/router.go",
+	} {
+		got, err := shouldScanForAntiCheat(path)
+		if err != nil {
+			t.Fatalf("shouldScanForAntiCheat(%q): %v", path, err)
+		}
+		if !got {
+			t.Errorf("authored subdir path unexpectedly skipped: %s", path)
 		}
 	}
 }

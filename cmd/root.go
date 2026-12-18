@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/release-utils/version"
 
 	"github.com/ossf/scorecard/v5/checker"
+	scorecardChecks "github.com/ossf/scorecard/v5/checks"
 	"github.com/ossf/scorecard/v5/clients"
 	"github.com/ossf/scorecard/v5/clients/azuredevopsrepo"
 	"github.com/ossf/scorecard/v5/clients/githubrepo"
@@ -47,6 +48,10 @@ import (
 // error during execution.
 var errChecksFailed = errors.New("one or more checks failed during execution")
 
+// errAntiCheatBelowMinScore is returned when --min-score is set and the
+// Anti-Cheat check score is below the configured threshold.
+var errAntiCheatBelowMinScore = errors.New("Anti-Cheat score is below --min-score threshold")
+
 const (
 	scorecardLong = "A program that shows the OpenSSF scorecard for an open source software."
 	scorecardUse  = `./scorecard (--repo=<repo> | --local=<folder> | --org=<organization> | ` +
@@ -56,6 +61,7 @@ const (
 
 // New creates a new instance of the scorecard command.
 func New(o *options.Options) *cobra.Command {
+	minScore := -1.0
 	cmd := &cobra.Command{
 		Use:   scorecardUse,
 		Short: scorecardShort,
@@ -71,11 +77,17 @@ func New(o *options.Options) *cobra.Command {
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return rootCmd(o)
+			return rootCmd(o, minScore)
 		},
 	}
 
 	o.AddFlags(cmd)
+	cmd.Flags().Float64Var(
+		&minScore,
+		"min-score",
+		-1,
+		"exit non-zero if the Anti-Cheat check score is below this threshold (-1 disables)",
+	)
 
 	// Add sub-commands.
 	cmd.AddCommand(serveCmd(o))
@@ -126,7 +138,7 @@ func buildRepoURLs(ctx context.Context, o *options.Options) ([]string, error) {
 }
 
 // rootCmd runs scorecard checks given a set of arguments.
-func rootCmd(o *options.Options) error {
+func rootCmd(o *options.Options, minScore float64) error {
 	ctx := context.Background()
 
 	// Build the list of repos (only split this logic out)
@@ -193,6 +205,7 @@ func rootCmd(o *options.Options) error {
 	// continue scanning all repos but return a non-nil error at the end so the
 	// process exit code reflects that something went wrong.
 	var sawRuntimeErr bool
+	var sawBelowMinScore bool
 	// Iterate and scan each repo using a helper to keep rootCmd small.
 	for _, uri := range repoURLs {
 		res, err := processRepo(ctx, uri, o, enabledProbes, enabledChecks, opts, checkDocs, pol)
@@ -207,13 +220,19 @@ func rootCmd(o *options.Options) error {
 		for _, c := range res.Checks {
 			if c.Error != nil {
 				sawRuntimeErr = true
-				break
+			}
+			if minScore >= 0 && c.Name == scorecardChecks.CheckAntiCheat && c.Error == nil && float64(c.Score) < minScore {
+				sawBelowMinScore = true
+				fmt.Fprintf(os.Stderr, "Anti-Cheat score %d is below --min-score %.2f for %s\n", c.Score, minScore, uri)
 			}
 		}
 	}
 
 	if sawRuntimeErr {
 		return errChecksFailed
+	}
+	if sawBelowMinScore {
+		return errAntiCheatBelowMinScore
 	}
 
 	return nil

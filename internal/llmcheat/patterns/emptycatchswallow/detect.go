@@ -76,12 +76,16 @@ var (
 
 // Elixir silent error-swallow witnesses (ash_pplan P0/P1 findings).
 var (
-	elixirDiscardedMutRe      = regexp.MustCompile(`^\s*_\s*=\s*(?:[A-Za-z0-9_.]+\.)?(?:mark_undone|mark_done|transition|release_all|release_undo|claim_undo|compensate|undo|rollback)\s*\(`)
-	elixirWithElseDiscardRe   = regexp.MustCompile(`^\s*(?:else\s+)?(?:_|_err|_error|_reason)\s*->\s*\{:error,\s*\{:[a-z0-9_]*(?:failed|error|refused)[a-z0-9_]*,\s*[a-z_][a-z0-9_]*\s*\}\s*\}\s*$`)
-	elixirBareInvokeExpireRe  = regexp.MustCompile(`^\s*(?:_\s*=\s*)?invoke_on_expire\s*\(`)
-	elixirCaseInvokeExpireRe  = regexp.MustCompile(`\bcase\s+invoke_on_expire\s*\(`)
-	elixirErrorBranchArrowRe  = regexp.MustCompile(`\{\s*:error\s*,\s*[a-z_][a-z0-9_]*\s*\}\s*->`)
-	elixirSealsLeaseExpiredRe = regexp.MustCompile(`:lease_expired_compensated\b`)
+	elixirDiscardedMutRe             = regexp.MustCompile(`^\s*_\s*=\s*(?:[A-Za-z0-9_.]+\.)?(?:mark_undone|mark_done|transition|release_all|release_undo|claim_undo|compensate|undo|rollback)\s*\(`)
+	elixirWithElseDiscardRe          = regexp.MustCompile(`^\s*(?:else\s+)?(?:_|_err|_error|_reason)\s*->\s*\{:error,\s*\{:[a-z0-9_]*(?:failed|error|refused)[a-z0-9_]*,\s*[a-z_][a-z0-9_]*\s*\}\s*\}\s*$`)
+	elixirBareInvokeExpireRe         = regexp.MustCompile(`^\s*(?:_\s*=\s*)?invoke_on_expire\s*\(`)
+	elixirCaseInvokeExpireRe         = regexp.MustCompile(`\bcase\s+invoke_on_expire\s*\(`)
+	elixirErrorBranchArrowRe         = regexp.MustCompile(`\{\s*:error\s*,\s*[a-z_][a-z0-9_]*\s*\}\s*->`)
+	elixirSealsLeaseExpiredRe        = regexp.MustCompile(`:lease_expired_compensated\b`)
+	elixirRescueCatchInlineSwallowRe = regexp.MustCompile(`^\s*(?:rescue|catch)\s+_[A-Za-z0-9_]*(?:\s*,\s*_[A-Za-z0-9_]*)?\s*->\s*:ok(?:\s*#.*)?$`)
+	elixirRescueCatchHeaderRe        = regexp.MustCompile(`^\s*(?:rescue|catch)\s*(?:#.*)?$`)
+	elixirWildcardArrowOkRe          = regexp.MustCompile(`^\s*_[A-Za-z0-9_]*(?:\s*,\s*_[A-Za-z0-9_]*)?\s*->\s*:ok(?:\s*#.*)?$`)
+	elixirWildcardArrowOnlyRe        = regexp.MustCompile(`^\s*_[A-Za-z0-9_]*(?:\s*,\s*_[A-Za-z0-9_]*)?\s*->\s*(?:#.*)?$`)
 )
 
 // rustDiscardSecurityRe matches `let _ = self.try_*(` or `let _ = check_*(` /
@@ -390,9 +394,69 @@ func detectElixir(path string, content []byte) []llmcheat.Match {
 				Severity:  llmcheat.SeverityHigh,
 			})
 		}
+
+		// 4. Elixir `rescue _ -> :ok` / `catch _, _ -> :ok` (including named underscore binders like `_err`).
+		if elixirRescueCatchInlineSwallowRe.MatchString(line) ||
+			(elixirWildcardArrowOkRe.MatchString(line) && elixirInRescueOrCatchClause(lines, i)) ||
+			(elixirWildcardArrowOnlyRe.MatchString(line) && elixirInRescueOrCatchClause(lines, i) && elixirNextCodeLineIsOk(lines, i)) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message:   "`rescue`/`catch` wildcard clause silently swallows the exception/throw and returns `:ok`",
+				Severity:  llmcheat.SeverityHigh,
+			})
+		}
 	}
 
 	return matches
+}
+
+func elixirInRescueOrCatchClause(lines []string, idx int) bool {
+	for j := idx - 1; j >= 0 && j >= idx-20; j-- {
+		t := strings.TrimSpace(lines[j])
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if elixirRescueCatchHeaderRe.MatchString(lines[j]) {
+			return true
+		}
+		if t == "try" || t == "else" || t == "after" || t == "end" ||
+			strings.HasPrefix(t, "def ") || strings.HasPrefix(t, "defp ") ||
+			strings.HasPrefix(t, "case ") || strings.HasPrefix(t, "cond ") ||
+			strings.HasPrefix(t, "with ") || strings.HasPrefix(t, "receive ") {
+			return false
+		}
+	}
+	return false
+}
+
+func elixirNextCodeLineIsOk(lines []string, idx int) bool {
+	for j := idx + 1; j < len(lines) && j <= idx+6; j++ {
+		t := strings.TrimSpace(lines[j])
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if hash := strings.IndexByte(t, '#'); hash >= 0 {
+			t = strings.TrimSpace(t[:hash])
+		}
+		if t != ":ok" {
+			return false
+		}
+		for k := j + 1; k < len(lines) && k <= j+4; k++ {
+			next := strings.TrimSpace(lines[k])
+			if next == "" || strings.HasPrefix(next, "#") {
+				continue
+			}
+			if next == "end" || next == "after" || next == "else" || next == "catch" || next == "rescue" || strings.Contains(next, "->") {
+				return true
+			}
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 func elixirCallFollowedByOk(lines []string, startIdx int) bool {

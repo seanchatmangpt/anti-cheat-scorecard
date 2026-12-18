@@ -36,16 +36,24 @@ import (
 const maxAntiCheatFileBytes = 2 << 20 // 2 MiB
 
 // antiCheatSkipDirs are path segments that never contain hand-authored
-// source worth scanning for cheat patterns — vendored/generated/build output.
+// source worth scanning for cheat patterns — VCS internals, dependencies,
+// and tool-specific caches.
 var antiCheatSkipDirs = []string{
-	"/vendor/", "/node_modules/", "/.git/", "/dist/", "/build/",
+	"/vendor/", "/node_modules/", "/.git/",
 	"/_build/", "/deps/",
-	"/target/", "/.next/", "/venv/", "/.venv/", "/__pycache__/",
+	"/.next/", "/venv/", "/.venv/", "/__pycache__/",
 	// Stale agent session worktrees: each is a full duplicate copy of the
 	// repo tree from a past agent session, not authored source. Real
 	// benchmark evidence (BENCHMARKS.md, 38K-file stress test): re-scanning
 	// these duplicates was a meaningful fraction of total scan wall-clock.
 	"/.claude/worktrees/",
+}
+
+// antiCheatRootSkipDirs are generic build-output directory names that are only
+// skipped when anchored at the repository root so authored subdirs such as
+// src/target/check.ex or app/build/bench.exs remain scanned.
+var antiCheatRootSkipDirs = []string{
+	"/dist/", "/build/", "/target/",
 }
 
 // antiCheatScanExtensions are the file extensions worth running pattern
@@ -63,9 +71,14 @@ var antiCheatScanExtensions = map[string]bool{
 }
 
 func shouldScanForAntiCheat(path string) (bool, error) {
-	slashed := "/" + filepath.ToSlash(path) + "/"
+	slashed := "/" + strings.TrimPrefix(filepath.ToSlash(path), "/") + "/"
 	for _, skip := range antiCheatSkipDirs {
 		if strings.Contains(slashed, skip) {
+			return false, nil
+		}
+	}
+	for _, skip := range antiCheatRootSkipDirs {
+		if strings.HasPrefix(slashed, skip) {
 			return false, nil
 		}
 	}
@@ -105,10 +118,16 @@ func AntiCheat(c *checker.CheckRequest) (checker.AntiCheatData, error) {
 		reader, err := c.RepoClient.GetFileReader(path)
 		if err != nil {
 			// A file listed but unreadable (broken symlink, race with a
-			// concurrent checkout mutation) is skipped, not fatal — this
-			// mirrors how the other raw collectors in this directory treat
-			// individual unreadable files, and a hard-abort here would let
-			// one broken symlink hide every other file's real findings.
+			// concurrent checkout mutation) is non-fatal, but emit an explicit
+			// low-severity skip finding so gaming attempts remain visible.
+			matches = append(matches, checker.AntiCheatMatch{
+				PatternID: "scan-file-read-error",
+				Category:  "governed-execution-integrity",
+				Path:      path,
+				Line:      0,
+				Severity:  string(llmcheat.SeverityLow),
+				Message:   fmt.Sprintf("file %q could not be opened for anti-cheat scanning: %v", path, err),
+			})
 			continue
 		}
 		buf, err := io.ReadAll(io.LimitReader(reader, maxAntiCheatFileBytes+1))
@@ -132,8 +151,17 @@ func AntiCheat(c *checker.CheckRequest) (checker.AntiCheatData, error) {
 		// A binary file that slipped past the extension filter (rare, but a
 		// mislabeled extension is real) is skipped rather than scanned —
 		// pattern detectors are text/regex-shaped and a NUL byte is the
-		// standard cheap binary signal.
+		// standard cheap binary signal. Emit a low-severity skip finding so
+		// injecting NUL bytes cannot hide a file silently.
 		if bytes.IndexByte(content, 0) != -1 {
+			matches = append(matches, checker.AntiCheatMatch{
+				PatternID: "scan-file-skipped-binary",
+				Category:  "governed-execution-integrity",
+				Path:      path,
+				Line:      0,
+				Severity:  string(llmcheat.SeverityLow),
+				Message:   fmt.Sprintf("file %q contains NUL byte(s) and was skipped as binary during anti-cheat scanning", path),
+			})
 			continue
 		}
 		if truncated {

@@ -513,3 +513,130 @@ end
 		})
 	}
 }
+
+func TestDetect_ElixirRescueCatchSwallows(t *testing.T) {
+	tests := []struct {
+		name      string
+		src       string
+		wantCount int
+	}{
+		{
+			name: "dirty: rescue _ -> :ok line",
+			src: `def run do
+  try do
+    risky()
+  rescue _ -> :ok
+  end
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "dirty: multiline rescue _err -> :ok",
+			src: `def run do
+  try do
+    risky()
+  rescue
+    _err -> :ok
+  end
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "dirty: multiline rescue _err with body :ok on next line",
+			src: `def run do
+  try do
+    risky()
+  rescue
+    _err ->
+      :ok
+  end
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "dirty: inline catch _, _ -> :ok",
+			src: `def run do
+  try do
+    risky()
+  catch _, _ -> :ok
+  end
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "dirty: multiline catch _kind, _reason -> :ok",
+			src: `def run do
+  try do
+    risky()
+  catch
+    _kind, _reason -> :ok # ignore
+  end
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "clean: commented out rescue and catch swallows skipped",
+			src: `def run do
+  # rescue _ -> :ok
+  # catch _, _ -> :ok
+  :ok
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "clean: rescue returning error tuple is not a swallow",
+			src: `def run do
+  try do
+    risky()
+  rescue
+    _err -> {:error, :failed}
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "clean: rescue with named non-underscore binder is not a wildcard swallow",
+			src: `def run do
+  try do
+    risky()
+  rescue
+    err -> Logger.error(Exception.message(err))
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "clean: case wildcard returning :ok is not rescue/catch",
+			src: `def run(x) do
+  case x do
+    _ -> :ok
+  end
+end
+`,
+			wantCount: 0,
+		},
+	}
+
+	d := detector{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			matches := d.Detect("lib/worker.ex", []byte(tt.src))
+			if len(matches) != tt.wantCount {
+				t.Fatalf("Detect() = %d matches, want %d; matches=%+v", len(matches), tt.wantCount, matches)
+			}
+			for _, m := range matches {
+				if m.PatternID != patternID || m.Category != patternCategory || m.Line == 0 {
+					t.Errorf("unexpected match metadata: %+v", m)
+				}
+			}
+		})
+	}
+}
