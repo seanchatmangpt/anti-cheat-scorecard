@@ -14,7 +14,108 @@
 
 package raw
 
-import "testing"
+import (
+	"bytes"
+	"errors"
+	"io"
+	"testing"
+
+	"github.com/ossf/scorecard/v5/checker"
+	"github.com/ossf/scorecard/v5/clients"
+)
+
+type antiCheatTestRepo struct {
+	clients.RepoClient
+	files map[string][]byte
+	errs  map[string]error
+}
+
+func (r *antiCheatTestRepo) ListFiles(pred func(string) (bool, error)) ([]string, error) {
+	var out []string
+	for p := range r.files {
+		ok, err := pred(p)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out = append(out, p)
+		}
+	}
+	for p := range r.errs {
+		ok, err := pred(p)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+type failingReadCloser struct {
+	err error
+}
+
+func (f failingReadCloser) Read([]byte) (int, error) { return 0, f.err }
+func (f failingReadCloser) Close() error             { return nil }
+
+func (r *antiCheatTestRepo) GetFileReader(filename string) (io.ReadCloser, error) {
+	if err, ok := r.errs[filename]; ok {
+		return failingReadCloser{err: err}, nil
+	}
+	return io.NopCloser(bytes.NewReader(r.files[filename])), nil
+}
+
+func TestAntiCheat_TruncationAndReadErrorSurfaced(t *testing.T) {
+	exact := bytes.Repeat([]byte("a"), maxAntiCheatFileBytes)
+	overLimit := append(bytes.Repeat([]byte("a"), maxAntiCheatFileBytes), 'b')
+	binaryOver := append([]byte{0}, bytes.Repeat([]byte("a"), maxAntiCheatFileBytes)...)
+
+	repo := &antiCheatTestRepo{
+		files: map[string][]byte{
+			"docs/exact.txt":  exact,
+			"docs/huge.txt":   overLimit,
+			"docs/binary.txt": binaryOver,
+		},
+		errs: map[string]error{
+			"docs/broken.txt": errors.New("simulated read failure"),
+		},
+	}
+
+	data, err := AntiCheat(&checker.CheckRequest{RepoClient: repo})
+	if err != nil {
+		t.Fatalf("AntiCheat returned unexpected error: %v", err)
+	}
+
+	var sawTruncated, sawReadErr bool
+	for _, m := range data.Matches {
+		switch m.Path {
+		case "docs/exact.txt":
+			if m.PatternID == "scan-file-truncated" {
+				t.Errorf("exact maxAntiCheatFileBytes file falsely flagged as truncated: %+v", m)
+			}
+		case "docs/binary.txt":
+			if m.PatternID == "scan-file-truncated" {
+				t.Errorf("binary file falsely flagged as truncated: %+v", m)
+			}
+		case "docs/huge.txt":
+			if m.PatternID == "scan-file-truncated" && m.Category == "governed-execution-integrity" {
+				sawTruncated = true
+			}
+		case "docs/broken.txt":
+			if m.PatternID == "scan-file-read-error" && m.Category == "governed-execution-integrity" {
+				sawReadErr = true
+			}
+		}
+	}
+	if !sawTruncated {
+		t.Errorf("expected scan-file-truncated match for docs/huge.txt, got %+v", data.Matches)
+	}
+	if !sawReadErr {
+		t.Errorf("expected scan-file-read-error match for docs/broken.txt, got %+v", data.Matches)
+	}
+}
 
 func TestAntiCheatScansChicagoEvidenceFormats(t *testing.T) {
 	for _, path := range []string{

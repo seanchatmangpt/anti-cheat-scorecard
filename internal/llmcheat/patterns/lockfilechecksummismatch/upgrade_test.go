@@ -1,6 +1,35 @@
 package lockfilechecksummismatch
 
-import "testing"
+import (
+	"bytes"
+	"strings"
+	"testing"
+)
+
+func TestUpgrade_ScannerErrSurfacedOnOverlongLine(t *testing.T) {
+	t.Parallel()
+	d := detector{}
+
+	// Line 1 is normal; line 2 exceeds bufio.Scanner's 1 MiB max token size.
+	overlong := append([]byte("# header\n"), bytes.Repeat([]byte("x"), (1024*1024)+16)...)
+	overlong = append(overlong, '\n')
+	got := d.Detect("Cargo.lock", overlong)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 match surfacing scanner error, got %+v", got)
+	}
+	if got[0].Line != 2 {
+		t.Errorf("expected error line 2, got %d", got[0].Line)
+	}
+	if !strings.Contains(got[0].Message, "scanner error") {
+		t.Errorf("expected message mentioning scanner error, got %q", got[0].Message)
+	}
+
+	// Negative control: normal lockfile under line limit emits zero matches.
+	clean := []byte("[[package]]\nname = \"ok\"\nversion = \"1.0.0\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\n")
+	if got := d.Detect("Cargo.lock", clean); len(got) != 0 {
+		t.Fatalf("clean lockfile unexpectedly flagged: %+v", got)
+	}
+}
 
 func TestUpgrade_MultiVersionAndHeaderScoping(t *testing.T) {
 	t.Parallel()

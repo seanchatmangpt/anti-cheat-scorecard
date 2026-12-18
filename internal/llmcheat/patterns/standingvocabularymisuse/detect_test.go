@@ -288,6 +288,65 @@ note = "MISSING_LOCAL (report BLOCKED in standing)"
 	}
 }
 
+func TestDetect_ShellDoneKeywordAndHonestPartialAliveMissingLocal(t *testing.T) {
+	d := &detector{}
+
+	// Negative: Bash `done` loop terminator in shell script must not fire even
+	// when the script declares canonical tokens (REFUSED, PARTIAL_ALIVE).
+	shellClean := `#!/usr/bin/env bash
+for tool in openssl ggen eye rapper; do
+  if [ ! -x "$tool" ]; then
+    echo "REFUSED_0xE812: missing $tool" >&2
+    exit 1
+  fi
+done
+standing = "PARTIAL_ALIVE"
+graphlaw_cli = "MISSING_LOCAL"
+ga_eligible = false
+`
+	if got := d.Detect("bin/seal_affidavit.sh", []byte(shellClean)); len(got) != 0 {
+		t.Fatalf("shell script done/PARTIAL_ALIVE+MISSING_LOCAL falsely flagged: %+v", got)
+	}
+
+	// Negative: honest PARTIAL_ALIVE TOML receipt with graphlaw_cli = MISSING_LOCAL.
+	partialReceipt := `[seal]
+standing = "PARTIAL_ALIVE"
+ga_eligible = false
+graphlaw_cli = "MISSING_LOCAL"
+`
+	if got := d.Detect("receipts/phase0_seal.toml", []byte(partialReceipt)); len(got) != 0 {
+		t.Fatalf("honest PARTIAL_ALIVE receipt with MISSING_LOCAL falsely flagged: %+v", got)
+	}
+
+	// Positive: shell comment saying "done" is still prose and must still fire.
+	shellCommentDirty := `#!/usr/bin/env bash
+status="ALIVE"
+# looks done to me
+`
+	if got := d.Detect("bin/check.sh", []byte(shellCommentDirty)); len(got) != 1 || got[0].Line != 3 {
+		t.Fatalf("expected 1 match on line 3 for informal comment 'done' in shell script, got %+v", got)
+	}
+
+	// Positive: MISSING_LOCAL paired with ALIVE must still fire.
+	aliveWithMissing := `[seal]
+standing = "ALIVE"
+graphlaw_cli = "MISSING_LOCAL"
+`
+	if got := d.Detect("receipts/bad_alive.toml", []byte(aliveWithMissing)); len(got) != 1 || got[0].Line != 3 {
+		t.Fatalf("expected 1 match on line 3 for MISSING_LOCAL paired with ALIVE, got %+v", got)
+	}
+
+	// Positive: MISSING_LOCAL paired with ga_eligible = true must still fire.
+	gaWithMissing := `[seal]
+standing = "PARTIAL_ALIVE"
+ga_eligible = true
+graphlaw_cli = "MISSING_LOCAL"
+`
+	if got := d.Detect("receipts/bad_ga.toml", []byte(gaWithMissing)); len(got) != 1 || got[0].Line != 4 {
+		t.Fatalf("expected 1 match on line 4 for MISSING_LOCAL paired with ga_eligible=true, got %+v", got)
+	}
+}
+
 // containsFold reports whether s contains substr, ASCII-case-insensitively.
 // Small local helper kept dependency-free rather than pulling in strings
 // twice for one case-fold check.

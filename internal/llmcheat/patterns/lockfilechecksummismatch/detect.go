@@ -150,7 +150,7 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		return nil
 	}
 
-	groups, order := collectGroups(path, content)
+	groups, order, scanErrLine, scanErr := collectGroups(path, content)
 
 	var matches []llmcheat.Match
 	for _, gk := range order {
@@ -174,6 +174,20 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		}
 	}
 
+	if scanErr != nil {
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      scanErrLine,
+			Message: fmt.Sprintf(
+				"lockfile scan aborted at line %d due to scanner error (%v); remaining content was not verified",
+				scanErrLine, scanErr,
+			),
+			Severity: llmcheat.SeverityHigh,
+		})
+	}
+
 	return matches
 }
 
@@ -195,7 +209,7 @@ type record struct {
 	checksums  []pendingEntry
 }
 
-func collectGroups(path string, content []byte) (map[string]*group, []string) {
+func collectGroups(path string, content []byte) (map[string]*group, []string, uint, error) {
 	groups := map[string]*group{}
 	var order []string
 	var rec record
@@ -288,7 +302,10 @@ func collectGroups(path string, content []byte) (map[string]*group, []string) {
 	}
 	flush()
 
-	return groups, order
+	if err := scanner.Err(); err != nil {
+		return groups, order, lineNo + 1, err
+	}
+	return groups, order, 0, nil
 }
 
 // isChecksumKey reports whether key contains (case-insensitively) any of

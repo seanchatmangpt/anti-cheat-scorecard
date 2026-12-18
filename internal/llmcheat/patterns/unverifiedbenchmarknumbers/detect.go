@@ -80,7 +80,7 @@ var (
 	sha512HexRe             = regexp.MustCompile(`\b[0-9a-fA-F]{128}\b`)
 	rustcPinRe              = regexp.MustCompile(`(?i)\brustc\s+\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9.]+)?\b`)
 	intNsUsRe               = regexp.MustCompile(`(?i)(?:^|[^.\d])(\d+)\s?(?:ns|µs|us)\b|\b\w+_(?:ns|us)\s*=\s*\d+\b`)
-	coldOrAirgappedClaimRe  = regexp.MustCompile(`(?i)\b(cold[- ]?(?:disk|cache|read)|air[- ]?gapped(?:\s+replay)?)\b`)
+	coldCacheClaimRe        = regexp.MustCompile(`(?i)\bcold[- ]?(?:disk|cache|read)\b`)
 	directIORe              = regexp.MustCompile(`\b(F_NOCACHE|O_DIRECT)\b`)
 	honestCacheDisclaimerRe = regexp.MustCompile(`(?i)(?:no|without)\s+(?:F_NOCACHE|O_DIRECT)|\bwarm[- ]?cache\b|\bremains?\s+unmeasured\b`)
 	retractedValueRe        = regexp.MustCompile(`(?i)\b(?:333\s?ns(?:/op)?|351\s?(?:µs|us)|583\s?ns)\b`)
@@ -361,7 +361,7 @@ func checkMeasuredBlock(lines []string, i int, path string) *llmcheat.Match {
 }
 
 func checkColdCacheClaim(lines []string, i int, path string) *llmcheat.Match {
-	if !coldOrAirgappedClaimRe.MatchString(lines[i]) {
+	if !coldCacheClaimRe.MatchString(lines[i]) {
 		return nil
 	}
 	if honestCacheDisclaimerRe.MatchString(lines[i]) {
@@ -374,7 +374,7 @@ func checkColdCacheClaim(lines []string, i int, path string) *llmcheat.Match {
 			Category:  category,
 			Path:      path,
 			Line:      uint(i + 1), //nolint:gosec
-			Message:   "cold-disk / air-gapped replay claim without F_NOCACHE or O_DIRECT (or explicit warm-cache disclaimer)",
+			Message:   "cold-disk / cold-cache claim without F_NOCACHE or O_DIRECT (or explicit warm-cache disclaimer)",
 			Severity:  llmcheat.SeverityMedium,
 		}
 	}

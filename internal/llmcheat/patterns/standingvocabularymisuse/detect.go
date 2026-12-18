@@ -30,6 +30,7 @@
 package standingvocabularymisuse
 
 import (
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -106,6 +107,22 @@ var proseNoteKeys = map[string]bool{
 // closed vocabulary itself, not an informal stand-in for it.
 var informalWordRe = regexp.MustCompile(`(?i)\b(done|working|finished|good|ready|stable)\b`)
 
+// shellDoneTailRe matches what may legally follow the Bash `done` loop
+// terminator keyword on the same line (end of line, terminator, pipe,
+// redirection, logical op, or comment).
+var shellDoneTailRe = regexp.MustCompile(`^\s*(?:$|[;|&><#])`)
+
+// partialAliveTokenRe, aliveTokenRe, negatedAliveRe, and gaEligibleTrueRe
+// distinguish honest PARTIAL_ALIVE reporting (where MISSING_LOCAL on a
+// non-standing tool/gate key is accurate) from contradictory ALIVE /
+// ga_eligible = true claims.
+var (
+	partialAliveTokenRe = regexp.MustCompile(`\bPARTIAL_ALIVE\b`)
+	aliveTokenRe        = regexp.MustCompile(`\bALIVE\b`)
+	negatedAliveRe      = regexp.MustCompile(`(?i)\b(?:not|never|non|no)\s+ALIVE\b`)
+	gaEligibleTrueRe    = regexp.MustCompile(`(?i)"?ga_eligible"?\s*[:=]\s*true\b`)
+)
+
 // detector is the unexported Pattern implementation for this package. It
 // carries no state: Detect is a pure function of its two arguments, as
 // required by the llmcheat.Pattern contract.
@@ -140,6 +157,8 @@ func (d *detector) Detect(path string, content []byte) []llmcheat.Match {
 
 	text := strings.ReplaceAll(string(content), "\r\n", "\n")
 	lines := strings.Split(text, "\n")
+	isShell := isShellScript(path, lines)
+	allowMissingLocal := fileReportsHonestPartialAlive(path, lines)
 
 	// Pass 1: flag non-canonical standing vocabulary tokens regardless of
 	// whether any canonical token appears elsewhere in the file (a receipt
@@ -165,7 +184,7 @@ func (d *detector) Detect(path string, content []byte) []llmcheat.Match {
 			})
 		}
 
-		if isMissingLocalStandingValue(line) {
+		if isMissingLocalStandingValue(line, allowMissingLocal) {
 			matches = append(matches, llmcheat.Match{
 				PatternID: patternID,
 				Category:  category,
@@ -199,6 +218,10 @@ func (d *detector) Detect(path string, content []byte) []llmcheat.Match {
 				// stand-in for it — not a violation.
 				continue
 			}
+			if isShell && word == "done" && isShellDoneKeyword(line, loc[0], loc[1]) {
+				// Bash `done` loop terminator keyword is syntax, not status prose.
+				continue
+			}
 
 			matches = append(matches, llmcheat.Match{
 				PatternID: patternID,
@@ -217,12 +240,68 @@ func (d *detector) Detect(path string, content []byte) []llmcheat.Match {
 	return matches
 }
 
+// isShellScript reports whether path or its shebang identifies a POSIX/Bash/Zsh
+// shell script.
+func isShellScript(path string, lines []string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".sh", ".bash", ".zsh", ".ksh", ".ash":
+		return true
+	}
+	if len(lines) > 0 && strings.HasPrefix(lines[0], "#!") {
+		shebang := strings.ToLower(lines[0])
+		if strings.Contains(shebang, "bash") || strings.Contains(shebang, "zsh") ||
+			strings.Contains(shebang, "ksh") || strings.Contains(shebang, "/sh") ||
+			strings.HasSuffix(shebang, " sh") {
+			return true
+		}
+	}
+	return false
+}
+
+// isShellDoneKeyword reports whether line[start:end] is the leading Bash
+// `done` loop terminator rather than a word in a comment or command argument.
+func isShellDoneKeyword(line string, start, end int) bool {
+	return strings.TrimSpace(line[:start]) == "" && shellDoneTailRe.MatchString(line[end:])
+}
+
+// fileReportsHonestPartialAlive reports whether the file clearly declares
+// PARTIAL_ALIVE without any contradictory ALIVE or ga_eligible = true claim.
+func fileReportsHonestPartialAlive(path string, lines []string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	isMD := ext == ".md" || ext == ".markdown"
+	hasPartial := false
+	hasAlive := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "//") || (!isMD && strings.HasPrefix(trimmed, "#")) {
+			continue
+		}
+		if partialAliveTokenRe.MatchString(line) {
+			hasPartial = true
+		}
+		if gaEligibleTrueRe.MatchString(line) {
+			hasAlive = true
+		}
+		cleaned := negatedAliveRe.ReplaceAllString(line, "")
+		if aliveTokenRe.MatchString(cleaned) {
+			hasAlive = true
+		}
+	}
+	return hasPartial && !hasAlive
+}
+
 // isMissingLocalStandingValue reports whether line uses literal ALL-CAPS
 // MISSING_LOCAL as a structured standing/status/gate value rather than as a
-// prose warning or note.
-func isMissingLocalStandingValue(line string) bool {
-	if missingLocalStandingLineRe.MatchString(line) || missingLocalTableCellRe.MatchString(line) {
+// prose warning or note. When allowMissingLocal is true (the file honestly
+// reports PARTIAL_ALIVE with no ALIVE / ga_eligible = true claim), non-standing
+// tool/gate keys and table cells are allowed; explicit `Standing: MISSING_LOCAL`
+// lines are still flagged.
+func isMissingLocalStandingValue(line string, allowMissingLocal bool) bool {
+	if missingLocalStandingLineRe.MatchString(line) {
 		return true
+	}
+	if missingLocalTableCellRe.MatchString(line) {
+		return !allowMissingLocal
 	}
 	trimmed := strings.TrimSpace(line)
 	if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
@@ -230,9 +309,13 @@ func isMissingLocalStandingValue(line string) bool {
 	}
 	for _, sub := range missingLocalKVRe.FindAllStringSubmatch(line, -1) {
 		key := strings.ToLower(sub[1])
-		if !proseNoteKeys[key] {
-			return true
+		if proseNoteKeys[key] {
+			continue
 		}
+		if allowMissingLocal && key != "standing" {
+			continue
+		}
+		return true
 	}
 	return false
 }

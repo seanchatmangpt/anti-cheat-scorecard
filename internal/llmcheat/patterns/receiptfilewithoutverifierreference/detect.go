@@ -91,6 +91,16 @@ var tomlVerifierKeyRe = regexp.MustCompile(`^\s*(?:schema|receipt_schema|verifie
 // prose-only .toml file under receipts/ is flagged as unparseable/unverifiable.
 var tomlKeyValueRe = regexp.MustCompile(`^\s*[A-Za-z0-9_.-]+\s*=`)
 
+// tomlSupersededTombstoneRe recognizes an explicit retired tombstone status in
+// a TOML receipt; tomlAliveClaimRe and tomlGAEligibleTrueRe prevent a file
+// from dodging verifier checks by adding SUPERSEDED_HISTORICAL alongside an
+// active ALIVE or ga_eligible = true claim.
+var (
+	tomlSupersededTombstoneRe = regexp.MustCompile(`(?i)^\s*(?:status|standing|receipt_status)\s*=\s*["']SUPERSEDED_HISTORICAL["']`)
+	tomlAliveClaimRe          = regexp.MustCompile(`(?i)^\s*(?:status|standing|receipt_status)\s*=\s*["']ALIVE(?:_PHASE\d+)?["']`)
+	tomlGAEligibleTrueRe      = regexp.MustCompile(`(?i)^\s*ga_eligible\s*=\s*true\b`)
+)
+
 // detector is the unexported implementation of llmcheat.Pattern for this
 // pattern. It holds no state: Detect is a pure function of its arguments.
 type detector struct{}
@@ -135,6 +145,10 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		}}
 	}
 
+	if isCycloneDXInventory(path, top) || isJSONSupersededTombstone(top) {
+		return nil
+	}
+
 	ok, unpinnedExternalSchema := hasVerifierReference(top)
 	if ok {
 		return nil
@@ -167,6 +181,8 @@ func detectReceiptTOML(path string, content []byte) []llmcheat.Match {
 
 	hasKeyValue := false
 	hasVerifier := false
+	isTombstone := false
+	claimsActiveAlive := false
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
@@ -175,13 +191,19 @@ func detectReceiptTOML(path string, content []byte) []llmcheat.Match {
 		if tomlKeyValueRe.MatchString(line) {
 			hasKeyValue = true
 		}
+		if tomlSupersededTombstoneRe.MatchString(line) {
+			isTombstone = true
+		}
+		if tomlAliveClaimRe.MatchString(line) || tomlGAEligibleTrueRe.MatchString(line) {
+			claimsActiveAlive = true
+		}
 		if tomlVerifierKeyRe.MatchString(line) {
 			hasVerifier = true
 			break
 		}
 	}
 
-	if hasVerifier {
+	if hasVerifier || (isTombstone && !claimsActiveAlive) {
 		return nil
 	}
 	if !hasKeyValue {
@@ -217,6 +239,56 @@ func isReceiptTOMLPath(path string) bool {
 	}
 	normalized := "/" + strings.TrimPrefix(filepath.ToSlash(path), "/")
 	return strings.Contains(normalized, "/receipts/")
+}
+
+func isCycloneDXInventory(path string, top map[string]json.RawMessage) bool {
+	if raw, ok := top["bomFormat"]; ok {
+		var bomFormat string
+		if err := json.Unmarshal(raw, &bomFormat); err == nil && strings.EqualFold(strings.TrimSpace(bomFormat), "CycloneDX") {
+			return true
+		}
+	}
+	base := strings.ToLower(filepath.Base(path))
+	if strings.Contains(base, "cyclonedx") {
+		if raw, ok := top["specVersion"]; ok && isNonEmptyJSONValue(raw) {
+			return true
+		}
+		if _, ok := top["components"]; ok {
+			return true
+		}
+		if _, ok := top["vulnerabilities"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func isJSONSupersededTombstone(top map[string]json.RawMessage) bool {
+	isTombstone := false
+	for _, key := range []string{"status", "standing", "receipt_status"} {
+		raw, ok := top[key]
+		if !ok {
+			continue
+		}
+		var val string
+		if err := json.Unmarshal(raw, &val); err != nil {
+			continue
+		}
+		upper := strings.ToUpper(strings.TrimSpace(val))
+		if upper == "SUPERSEDED_HISTORICAL" {
+			isTombstone = true
+		}
+		if upper == "ALIVE" || strings.HasPrefix(upper, "ALIVE_PHASE") {
+			return false
+		}
+	}
+	if raw, ok := top["ga_eligible"]; ok {
+		var ga bool
+		if err := json.Unmarshal(raw, &ga); err == nil && ga {
+			return false
+		}
+	}
+	return isTombstone
 }
 
 // hasVerifierReference reports whether top contains a non-empty recognized

@@ -354,18 +354,28 @@ func TestDetect_RustBareAssertIsOk_PositiveAndNegative(t *testing.T) {
 	d := detector{}
 
 	dirty := `#[test]
-fn test_weak_ok_checks() {
-    let result = parse(&input);
-    assert!(result.is_ok());
-    assert!(compute(1, 2).is_ok());
-    assert!(result.is_ok(), "expected ok");
+fn test_tautological_and_mocked_ok_checks() {
+    assert!(Ok::<(), &str>(()).is_ok());
+    assert!(Result::Ok(42).is_ok());
+    assert!(mock_verify(&input).is_ok());
+    let res = Ok(());
+    assert!(res.is_ok());
+    let mocked = stub_parse(&input);
+    assert!(mocked.is_ok(), "expected ok");
 }
 `
 	matches := d.Detect("tests/parser_test.rs", []byte(dirty))
-	if len(matches) != 3 {
-		t.Fatalf("expected 3 matches for bare assert!(expr.is_ok()), got %d: %+v", len(matches), matches)
+	if len(matches) != 5 {
+		t.Fatalf("expected 5 matches for tautological/mocked assert!(expr.is_ok()), got %d: %+v", len(matches), matches)
 	}
-	wantLines := []uint{4, 5, 6}
+	wantLines := []uint{3, 4, 5, 7, 9}
+	wantSevs := []llmcheat.Severity{
+		llmcheat.SeverityHigh,
+		llmcheat.SeverityHigh,
+		llmcheat.SeverityMedium,
+		llmcheat.SeverityHigh,
+		llmcheat.SeverityMedium,
+	}
 	for i, wantLine := range wantLines {
 		got := matches[i]
 		if got.PatternID != patternID {
@@ -377,15 +387,20 @@ fn test_weak_ok_checks() {
 		if got.Line != wantLine {
 			t.Errorf("matches[%d].Line = %d, want %d", i, got.Line, wantLine)
 		}
-		if got.Severity != llmcheat.SeverityMedium {
-			t.Errorf("matches[%d].Severity = %q, want %q", i, got.Severity, llmcheat.SeverityMedium)
+		if got.Severity != wantSevs[i] {
+			t.Errorf("matches[%d].Severity = %q, want %q", i, got.Severity, wantSevs[i])
 		}
 	}
 
 	clean := `#[test]
-fn test_structural_ok_checks() {
+fn test_real_result_unit_and_structural_ok_checks() {
     let result = parse(&input);
-    // assert!(result.is_ok());
+    assert!(result.is_ok());
+    assert!(verify_bit_conservation(&a, &b).is_ok());
+    assert!(mldsa87_verify(&pk, m, CTX, v).is_ok(), "valid signature must verify");
+    assert!(t.seal(&key(), &[1u8; 12]).is_ok());
+    assert!(inspect(&bytes).is_ok());
+    // assert!(Ok(()).is_ok());
     assert!(result.is_ok_and(|v| v.len() == 3));
     assert!(matches!(result, Ok(ref v) if v[0] == "head"));
     assert!(result.is_ok() && result.unwrap().len() == 3);
@@ -394,6 +409,6 @@ fn test_structural_ok_checks() {
 }
 `
 	if got := d.Detect("tests/parser_test.rs", []byte(clean)); len(got) != 0 {
-		t.Fatalf("expected 0 matches for structural Ok checks, got %+v", got)
+		t.Fatalf("expected 0 matches for legitimate Result<()> and structural Ok checks, got %+v", got)
 	}
 }

@@ -74,11 +74,16 @@ var (
 	// are the same expression — e.g. `assert_eq!(1, 1)`.
 	rustAssertEqMacroRe = regexp.MustCompile(`\bassert_eq!\s*\(\s*([^,()]+?)\s*,\s*([^,()]+?)\s*\)`)
 
-	// rustAssertIsOkRe matches Rust's bare `assert!(<expr>.is_ok())` (optionally
-	// followed by a `, "message"` clause), which proves only non-error rather
-	// than structural correctness. It does not match `is_ok_and(...)` or
-	// compound checks such as `assert!(x.is_ok() && ...)`.
-	rustAssertIsOkRe = regexp.MustCompile(`\bassert!\s*\([^;]*\.is_ok\(\s*\)\s*(?:,|\))`)
+	// rustAssertIsOkRe matches Rust's `assert!(<expr>.is_ok())` (optionally
+	// followed by a `, "message"` clause) and captures `<expr>` so
+	// detectRustBareIsOk can distinguish tautological/mocked oracles (`Ok(...)`,
+	// `mock_*`, `stub_*`, `fake_*`, `dummy_*`, `noop`) from legitimate
+	// `Result<()>` assertions on real error-returning calls.
+	rustAssertIsOkRe   = regexp.MustCompile(`\bassert!\s*\(\s*(.+?)\.is_ok\(\s*\)\s*(?:,|\))`)
+	rustOkLiteralRe    = regexp.MustCompile(`^(?:(?:std::result::|core::result::)?Result::)?Ok(?:::<[^>]*>)?\s*\(`)
+	rustMockedIdentRe  = regexp.MustCompile(`(?:(?i)\b(?:mock|stub|fake|dummy|noop|no_op)\b|(?i)\b(?:mock|stub|fake|dummy|noop|no_op)_|(?:^|[^A-Za-z0-9_])(?:mock|stub|fake|dummy|noop|no_op)[A-Z])`)
+	rustPlainIdentRe   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	rustLetBindingRe   = regexp.MustCompile(`^\s*let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[^=]+)?\s*=\s*(.+?)\s*;?\s*$`)
 
 	// elixirAssertTrueRe and elixirRefuteFalseRe match Elixir's bare
 	// `assert true` / `refute false` tautologies (optionally followed by a
@@ -393,9 +398,11 @@ func findSoleNegativeRefute(lines []string, start, end int) int {
 	return -1
 }
 
-// detectRustBareIsOk flags Rust's bare `assert!(expr.is_ok())` assertions
-// that prove only an Ok variant rather than structural correctness (no
-// `is_ok_and`, no compound condition, no structural binding).
+// detectRustBareIsOk flags Rust's `assert!(expr.is_ok())` only when the
+// asserted expression (or the local `let` binding it references) is actually
+// tautological (literal `Ok(...)`) or mocked/stubbed (`mock_*`, `stub_*`,
+// `fake_*`, `dummy_*`, `noop`). Legitimate `Result<()>` assertions on real
+// error-returning calls (e.g. `assert!(verify(...).is_ok())`) are not flagged.
 func detectRustBareIsOk(path string, lines []string) []llmcheat.Match {
 	var matches []llmcheat.Match
 	for i, line := range lines {
@@ -403,7 +410,16 @@ func detectRustBareIsOk(path string, lines []string) []llmcheat.Match {
 		if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		if !rustAssertIsOkRe.MatchString(line) {
+		m := rustAssertIsOkRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		expr := strings.TrimSpace(m[1])
+		if strings.Contains(expr, "&&") || strings.Contains(expr, "||") {
+			continue
+		}
+		reason, sev, bad := classifyRustIsOkExpr(expr, lines, i)
+		if !bad {
 			continue
 		}
 		matches = append(matches, llmcheat.Match{
@@ -412,13 +428,50 @@ func detectRustBareIsOk(path string, lines []string) []llmcheat.Match {
 			Path:      path,
 			Line:      uint(i + 1),
 			Message: fmt.Sprintf(
-				"bare `assert!(expr.is_ok())` proves only non-error without checking the inner value (prefer `is_ok_and` or structural binding): %s",
-				trimmed,
+				"tautological or mocked `assert!(expr.is_ok())` (%s): %s",
+				reason, trimmed,
 			),
-			Severity: llmcheat.SeverityMedium,
+			Severity: sev,
 		})
 	}
 	return matches
+}
+
+func classifyRustIsOkExpr(expr string, lines []string, idx int) (string, llmcheat.Severity, bool) {
+	if rustOkLiteralRe.MatchString(expr) {
+		return "literal Ok(...) can never fail", llmcheat.SeverityHigh, true
+	}
+	if rustMockedIdentRe.MatchString(expr) {
+		return "call/oracle appears mocked or stubbed", llmcheat.SeverityMedium, true
+	}
+	if rustPlainIdentRe.MatchString(expr) {
+		start := idx - 12
+		if start < 0 {
+			start = 0
+		}
+		for j := idx - 1; j >= start; j-- {
+			t := strings.TrimSpace(lines[j])
+			if strings.HasPrefix(t, "//") || strings.HasPrefix(t, "fn ") {
+				if strings.HasPrefix(t, "fn ") {
+					break
+				}
+				continue
+			}
+			bm := rustLetBindingRe.FindStringSubmatch(lines[j])
+			if bm == nil || bm[1] != expr {
+				continue
+			}
+			rhs := strings.TrimSpace(bm[2])
+			if rustOkLiteralRe.MatchString(rhs) {
+				return fmt.Sprintf("%q is bound to literal Ok(...) on line %d", expr, j+1), llmcheat.SeverityHigh, true
+			}
+			if rustMockedIdentRe.MatchString(rhs) {
+				return fmt.Sprintf("%q is bound to a mocked/stubbed call on line %d", expr, j+1), llmcheat.SeverityMedium, true
+			}
+			break
+		}
+	}
+	return "", "", false
 }
 
 func init() {

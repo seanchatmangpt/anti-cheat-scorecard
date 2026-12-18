@@ -31,4 +31,16 @@ An earlier retracted L1 header-only loop (333 ns/op) must not be cited.
 	if got := d.Detect("docs/bench.md", []byte("[RETRACTED] earlier loop (333 ns/op) must not be cited\n")); len(got) != 0 {
 		t.Fatalf("qualified retracted citation falsely flagged: %+v", got)
 	}
+
+	// Negative: air-gapped / zero-network protocol row must not demand F_NOCACHE/O_DIRECT.
+	networkRow := []byte("| Network | Strictly air-gapped / zero network access for offline replay (receipts/replay.json) |\n")
+	if got := d.Detect("papers/benchmark_protocol.md", networkRow); len(got) != 0 {
+		t.Fatalf("air-gapped network protocol row falsely demanded disk cache flags: %+v", got)
+	}
+
+	// Positive: cold-cache claim that also mentions air-gapped must still demand F_NOCACHE/O_DIRECT.
+	coldAirgapped := []byte("Cold-cache air-gapped replay finishes in 301us (scripts/bench.sh)\n")
+	if got := d.Detect("docs/bench.md", coldAirgapped); len(got) != 1 {
+		t.Fatalf("cold-cache air-gapped claim without F_NOCACHE/O_DIRECT want 1 match, got %+v", got)
+	}
 }

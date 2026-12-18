@@ -111,10 +111,23 @@ func AntiCheat(c *checker.CheckRequest) (checker.AntiCheatData, error) {
 			// one broken symlink hide every other file's real findings.
 			continue
 		}
-		content, err := io.ReadAll(io.LimitReader(reader, maxAntiCheatFileBytes))
+		buf, err := io.ReadAll(io.LimitReader(reader, maxAntiCheatFileBytes+1))
 		reader.Close()
 		if err != nil {
+			matches = append(matches, checker.AntiCheatMatch{
+				PatternID: "scan-file-read-error",
+				Category:  "governed-execution-integrity",
+				Path:      path,
+				Line:      0,
+				Severity:  string(llmcheat.SeverityMedium),
+				Message:   fmt.Sprintf("file %q could not be read completely for anti-cheat scanning: %v", path, err),
+			})
 			continue
+		}
+		truncated := len(buf) > maxAntiCheatFileBytes
+		content := buf
+		if truncated {
+			content = buf[:maxAntiCheatFileBytes]
 		}
 		// A binary file that slipped past the extension filter (rare, but a
 		// mislabeled extension is real) is skipped rather than scanned —
@@ -122,6 +135,16 @@ func AntiCheat(c *checker.CheckRequest) (checker.AntiCheatData, error) {
 		// standard cheap binary signal.
 		if bytes.IndexByte(content, 0) != -1 {
 			continue
+		}
+		if truncated {
+			matches = append(matches, checker.AntiCheatMatch{
+				PatternID: "scan-file-truncated",
+				Category:  "governed-execution-integrity",
+				Path:      path,
+				Line:      0,
+				Severity:  string(llmcheat.SeverityMedium),
+				Message:   fmt.Sprintf("file %q exceeds maxAntiCheatFileBytes (%d bytes); unread tail was not scanned", path, maxAntiCheatFileBytes),
+			})
 		}
 		recordCrossFileInput(&xf, path, content)
 
