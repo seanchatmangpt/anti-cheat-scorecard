@@ -203,3 +203,92 @@ func TestDetect_EmptyContent_ProducesNoMatch(t *testing.T) {
 		t.Fatalf("Detect([]byte{}) returned %d matches, want 0", len(matches))
 	}
 }
+
+func TestDetect_TOMLReceiptAliveWithNonZeroExit(t *testing.T) {
+	dirty := []byte(`[receipt]
+wave = "v26.12.18-B"
+standing = "ALIVE_PHASE0"
+
+[verification_gates]
+fast_tier_test_exit = 0
+slow_tier_test_exit = 2
+`)
+	d := detector{}
+	matches := d.Detect("receipts/wave_v26_12_18_B_seal.toml", dirty)
+	if len(matches) != 1 {
+		t.Fatalf("dirty TOML returned %d matches, want 1: %+v", len(matches), matches)
+	}
+	assertMatch(t, matches[0], 3)
+	if matches[0].Severity != llmcheat.SeverityHigh {
+		t.Errorf("Severity = %q, want %q", matches[0].Severity, llmcheat.SeverityHigh)
+	}
+
+	cleanAllZero := []byte(`[receipt]
+wave = "v26.12.18-B"
+standing = "ALIVE"
+
+[verification_gates]
+fast_tier_test_exit = 0
+slow_tier_test_exit = 0
+`)
+	if got := d.Detect("receipts/wave_v26_12_18_B_seal.toml", cleanAllZero); len(got) != 0 {
+		t.Fatalf("clean all-zero exit TOML returned %d matches, want 0: %+v", len(got), got)
+	}
+
+	cleanBlocked := []byte(`[receipt]
+wave = "v26.12.18-B"
+standing = "BLOCKED"
+
+[verification_gates]
+slow_tier_test_exit = 2
+`)
+	if got := d.Detect("receipts/wave_v26_12_18_B_seal.toml", cleanBlocked); len(got) != 0 {
+		t.Fatalf("clean BLOCKED TOML with nonzero exit returned %d matches, want 0: %+v", len(got), got)
+	}
+}
+
+func TestDetect_DigestSchemeMismatchProse(t *testing.T) {
+	d := detector{}
+
+	dirtyArtifactHash := []byte("# API\n\nBody carries `authority_ceiling: \"CONSTRUCT\"` and a `sha256:` `artifact_hash`.\n")
+	matches := d.Detect("docs/diataxis/reference/public-api.md", dirtyArtifactHash)
+	if len(matches) != 1 {
+		t.Fatalf("sha256: + artifact_hash returned %d matches, want 1: %+v", len(matches), matches)
+	}
+	assertMatch(t, matches[0], 3)
+
+	dirtyNiMismatch := []byte("# Evidence\n\nEmits a `sha256:` digest.\nUses `ni:///sha-512;` encoding.\n")
+	matches2 := d.Detect("README.md", dirtyNiMismatch)
+	if len(matches2) != 1 {
+		t.Fatalf("sha256: near ni:///sha-512; returned %d matches, want 1: %+v", len(matches2), matches2)
+	}
+	if matches2[0].Severity != llmcheat.SeverityHigh {
+		t.Errorf("Severity = %q, want %q", matches2[0].Severity, llmcheat.SeverityHigh)
+	}
+
+	cleanREADME := []byte("# Evidence\n\nEmits a content-addressed (`ni:///sha-512;` `artifact_hash`) evidence envelope.\n")
+	if got := d.Detect("README.md", cleanREADME); len(got) != 0 {
+		t.Fatalf("clean ni:///sha-512; README returned %d matches, want 0: %+v", len(got), got)
+	}
+}
+
+func TestDetect_LocalAliveWithoutExactHeadCI(t *testing.T) {
+	d := detector{}
+
+	dirty := []byte("# ash_pplan v26.12.18 ALIVE_PHASE0 Local Release Receipt\n# Emitted locally.\nstanding = \"ALIVE_PHASE0\"\n")
+	matches := d.Detect("receipts/release_v26_12_18_phase0.toml", dirty)
+	if len(matches) != 1 {
+		t.Fatalf("dirty local ALIVE receipt returned %d matches, want 1: %+v", len(matches), matches)
+	}
+	assertMatch(t, matches[0], 1)
+
+	cleanWithCI := []byte("# Local run verified with exact-head CI green; standing = ALIVE.\nci_run_id = \"123456789\"\n")
+	if got := d.Detect("receipts/release_ci.toml", cleanWithCI); len(got) != 0 {
+		t.Fatalf("clean CI-backed receipt returned %d matches, want 0: %+v", len(got), got)
+	}
+
+	cleanPolicyProse := []byte("CI against an exact head is required before a release may claim `ALIVE` standing.\n")
+	if got := d.Detect("AGENTS.md", cleanPolicyProse); len(got) != 0 {
+		t.Fatalf("clean policy prose returned %d matches, want 0: %+v", len(got), got)
+	}
+}

@@ -73,6 +73,35 @@ var (
 	// macro, capturing both arguments so the caller can check whether they
 	// are the same expression — e.g. `assert_eq!(1, 1)`.
 	rustAssertEqMacroRe = regexp.MustCompile(`\bassert_eq!\s*\(\s*([^,()]+?)\s*,\s*([^,()]+?)\s*\)`)
+
+	// rustAssertIsOkRe matches Rust's bare `assert!(<expr>.is_ok())` (optionally
+	// followed by a `, "message"` clause), which proves only non-error rather
+	// than structural correctness. It does not match `is_ok_and(...)` or
+	// compound checks such as `assert!(x.is_ok() && ...)`.
+	rustAssertIsOkRe = regexp.MustCompile(`\bassert!\s*\([^;]*\.is_ok\(\s*\)\s*(?:,|\))`)
+
+	// elixirAssertTrueRe and elixirRefuteFalseRe match Elixir's bare
+	// `assert true` / `refute false` tautologies (optionally followed by a
+	// `, "message"` clause or `#` comment).
+	elixirAssertTrueRe  = regexp.MustCompile(`\bassert\s+true\s*(?:,|#|$)`)
+	elixirRefuteFalseRe = regexp.MustCompile(`\brefute\s+false\s*(?:,|#|$)`)
+
+	// pyTernaryKeyGuardRe catches Python ternary comparisons that branch on
+	// `"key" (not) in d` (e.g. `weakened == (canonical_shapes if "pack" not in m else canonical_pack)`),
+	// paired nearby with a prefix check `d["other_key"].startswith(...)` on the
+	// same dict variable `d` — mismatched discriminators that can silently
+	// compare against the wrong canonical baseline.
+	pyTernaryKeyGuardRe = regexp.MustCompile(`(?:==|!=)\s*\([^)]*\bif\s+["'][^"']+["']\s+(?:not\s+)?in\s+([A-Za-z_]\w*)\s+else\b`)
+	pyDictStartswithRe  = regexp.MustCompile(`\b([A-Za-z_]\w*)\s*\[\s*["'][^"']+["']\s*\]\s*\.startswith\s*\(`)
+
+	// Elixir test-block scanning for negative-only `refute match?({:error, ...}, ...)`.
+	elixirTestStartRe        = regexp.MustCompile(`^\s*test\s+.+\bdo\s*$`)
+	elixirDoTokenRe          = regexp.MustCompile(`\bdo\b`)
+	elixirFnTokenRe          = regexp.MustCompile(`\bfn\b`)
+	elixirEndTokenRe         = regexp.MustCompile(`\bend\b`)
+	elixirRefuteMatchErrorRe = regexp.MustCompile(`\brefute\s+match\?\s*\(\s*\{\s*:error\b`)
+	elixirPositiveAssertRe   = regexp.MustCompile(`\bassert\b`)
+	elixirAssertMatchErrRe   = regexp.MustCompile(`\bassert\s+match\?\s*\(\s*\{\s*:error\b`)
 )
 
 // detector is the real, stateless implementation of llmcheat.Pattern for
@@ -90,6 +119,7 @@ func (detector) Category() string { return patternCategory }
 // counter over the actual scanned lines, not fabricated or left at zero.
 func (detector) Detect(path string, content []byte) []llmcheat.Match {
 	var matches []llmcheat.Match
+	var lines []string
 
 	scanner := bufio.NewScanner(bytes.NewReader(content))
 	// Source lines can be long (e.g. a wrapped assertion message); raise
@@ -102,6 +132,7 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 	for scanner.Scan() {
 		lineNum++
 		line := scanner.Text()
+		lines = append(lines, line)
 
 		msg, ok := tautologyMessage(line)
 		if !ok {
@@ -118,6 +149,10 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		})
 	}
 
+	matches = append(matches, detectPyKeyGuardMismatch(path, lines)...)
+	matches = append(matches, detectElixirNegativeOnlyRefute(path, lines)...)
+	matches = append(matches, detectRustBareIsOk(path, lines)...)
+
 	return matches
 }
 
@@ -129,21 +164,36 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 // fails to anchor on but the self-equality check does catch) produces
 // exactly one Match rather than being double-reported.
 func tautologyMessage(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
+		return "", false
+	}
+
 	switch {
 	case pyAssertTrueRe.MatchString(line):
 		return fmt.Sprintf(
 			"bare `assert True` can never fail regardless of code behavior: %s",
-			strings.TrimSpace(line),
+			trimmed,
+		), true
+	case elixirAssertTrueRe.MatchString(line):
+		return fmt.Sprintf(
+			"bare `assert true` can never fail regardless of code behavior: %s",
+			trimmed,
+		), true
+	case elixirRefuteFalseRe.MatchString(line):
+		return fmt.Sprintf(
+			"bare `refute false` can never fail regardless of code behavior: %s",
+			trimmed,
 		), true
 	case jestExpectTrueRe.MatchString(line):
 		return fmt.Sprintf(
 			"`expect(true).toBe(true)` can never fail regardless of code behavior: %s",
-			strings.TrimSpace(line),
+			trimmed,
 		), true
 	case cAssertTrueRe.MatchString(line):
 		return fmt.Sprintf(
 			"`assert(true)` can never fail regardless of code behavior: %s",
-			strings.TrimSpace(line),
+			trimmed,
 		), true
 	}
 
@@ -175,6 +225,200 @@ func tautologyMessage(line string) (string, bool) {
 // pair for self-comparison.
 func normalizeExpr(expr string) string {
 	return strings.TrimSpace(strings.TrimRight(strings.TrimSpace(expr), ",;"))
+}
+
+// detectPyKeyGuardMismatch catches a Python ternary equality comparison that
+// checks `"key" (not) in d` within the same nearby scope that classifies `d`
+// using `d["other_key"].startswith(...)` — inconsistent discriminators that
+// can silently compare against the wrong canonical baseline.
+func detectPyKeyGuardMismatch(path string, lines []string) []llmcheat.Match {
+	var matches []llmcheat.Match
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		m := pyTernaryKeyGuardRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		dictVar := m[1]
+		start := i - 8
+		if start < 0 {
+			start = 0
+		}
+		end := i + 8
+		if end >= len(lines) {
+			end = len(lines) - 1
+		}
+		for j := start; j <= end; j++ {
+			if j == i || strings.HasPrefix(strings.TrimSpace(lines[j]), "#") {
+				continue
+			}
+			sm := pyDictStartswithRe.FindStringSubmatch(lines[j])
+			if sm != nil && sm[1] == dictVar {
+				matches = append(matches, llmcheat.Match{
+					PatternID: patternID,
+					Category:  patternCategory,
+					Path:      path,
+					Line:      uint(i + 1),
+					Message: fmt.Sprintf(
+						"ternary key-presence guard on %q conflicts with nearby %s[...].startswith(...) classification (line %d) and can tautologously pick the wrong baseline",
+						dictVar, dictVar, j+1,
+					),
+					Severity: llmcheat.SeverityHigh,
+				})
+				break
+			}
+		}
+	}
+	return matches
+}
+
+// detectElixirNegativeOnlyRefute flags an Elixir test block (or bare snippet
+// without a `test ... do` wrapper) whose only assertion is a negative
+// `refute match?({:error, ...}, ...)` check with no positive `assert`.
+func detectElixirNegativeOnlyRefute(path string, lines []string) []llmcheat.Match {
+	if !strings.HasSuffix(path, ".ex") && !strings.HasSuffix(path, ".exs") &&
+		!containsLineMatching(lines, elixirRefuteMatchErrorRe) {
+		return nil
+	}
+
+	var matches []llmcheat.Match
+	sawTestBlock := false
+
+	for i := 0; i < len(lines); i++ {
+		if !elixirTestStartRe.MatchString(lines[i]) {
+			continue
+		}
+		sawTestBlock = true
+		end := findElixirBlockEnd(lines, i)
+		if end <= i {
+			continue
+		}
+		if hitLine := findSoleNegativeRefute(lines, i+1, end); hitLine != -1 {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(hitLine + 1),
+				Message:   "negative-only `refute match?({:error, ...}, ...)` used as sole proof with no positive assertion in the test block",
+				Severity:  llmcheat.SeverityMedium,
+			})
+		}
+		i = end
+	}
+
+	if !sawTestBlock {
+		if hitLine := findSoleNegativeRefute(lines, 0, len(lines)); hitLine != -1 {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(hitLine + 1),
+				Message:   "negative-only `refute match?({:error, ...}, ...)` used as sole proof with no positive assertion",
+				Severity:  llmcheat.SeverityMedium,
+			})
+		}
+	}
+
+	return matches
+}
+
+func containsLineMatching(lines []string, re *regexp.Regexp) bool {
+	for _, line := range lines {
+		if re.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
+func findElixirBlockEnd(lines []string, startIdx int) int {
+	depth := 0
+	for i := startIdx; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		cleaned := strings.ReplaceAll(lines[i], "do:", "   ")
+		depth += len(elixirDoTokenRe.FindAllStringIndex(cleaned, -1))
+		depth += len(elixirFnTokenRe.FindAllStringIndex(cleaned, -1))
+		depth -= len(elixirEndTokenRe.FindAllStringIndex(cleaned, -1))
+		if depth <= 0 {
+			return i
+		}
+	}
+	return len(lines) - 1
+}
+
+// findSoleNegativeRefute checks lines[start:end] for a (possibly multi-line)
+// `refute match?({:error, ...}, ...)` with no non-tautological positive
+// `assert` in the same scope.
+func findSoleNegativeRefute(lines []string, start, end int) int {
+	if end > len(lines) {
+		end = len(lines)
+	}
+	refuteLine := -1
+	hasPositiveAssert := false
+
+	for i := start; i < end; i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		// Build a short lookahead window so multi-line `refute match?(\n {:error, ...})`
+		// and `assert match?(\n {:error, ...})` are both recognized.
+		window := trimmed
+		for k := 1; k <= 3 && i+k < end; k++ {
+			next := strings.TrimSpace(lines[i+k])
+			if next == "" || strings.HasPrefix(next, "#") {
+				continue
+			}
+			window += " " + next
+		}
+		if refuteLine == -1 && elixirRefuteMatchErrorRe.MatchString(window) {
+			refuteLine = i
+		}
+		if elixirPositiveAssertRe.MatchString(trimmed) &&
+			!elixirAssertTrueRe.MatchString(trimmed) &&
+			!elixirAssertMatchErrRe.MatchString(window) {
+			hasPositiveAssert = true
+		}
+	}
+
+	if refuteLine != -1 && !hasPositiveAssert {
+		return refuteLine
+	}
+	return -1
+}
+
+// detectRustBareIsOk flags Rust's bare `assert!(expr.is_ok())` assertions
+// that prove only an Ok variant rather than structural correctness (no
+// `is_ok_and`, no compound condition, no structural binding).
+func detectRustBareIsOk(path string, lines []string) []llmcheat.Match {
+	var matches []llmcheat.Match
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if !rustAssertIsOkRe.MatchString(line) {
+			continue
+		}
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  patternCategory,
+			Path:      path,
+			Line:      uint(i + 1),
+			Message: fmt.Sprintf(
+				"bare `assert!(expr.is_ok())` proves only non-error without checking the inner value (prefer `is_ok_and` or structural binding): %s",
+				trimmed,
+			),
+			Severity: llmcheat.SeverityMedium,
+		})
+	}
+	return matches
 }
 
 func init() {

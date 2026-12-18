@@ -26,6 +26,7 @@ package declaredinvariantnotenforced
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -68,6 +69,38 @@ var returnErrRe = regexp.MustCompile(`(?i)\breturn\b.*\berr`)
 var commentPrefixes = []string{
 	"///", "//", "/*", "*/", "*", "#", "--", ";;", ";", "%", "<!--", "-->", `"""`, "'''",
 }
+
+// Elixir structural verifier invariant matchers (ash_pplan witnesses).
+var (
+	elixirDefAnyRe         = regexp.MustCompile(`^\s*defp?\s+([a-z_]\w*[!?]?)\s*\(`)
+	elixirRoundtripDefRe   = regexp.MustCompile(`^verify_\w*roundtrip\w*[!?]?$`)
+	elixirPowlOcelDefRe    = regexp.MustCompile(`^(?:verify_\w*(?:powl|ocel)\w*|verify_\w*roundtrip\w*|collect_powl_\w*)[!?]?$`)
+	elixirValidateVerifyRe = regexp.MustCompile(`^(?:validate|verify)_\w+[!?]?$`)
+	elixirStatesRefRe      = regexp.MustCompile(`\.states\b`)
+	elixirGoalsRefRe       = regexp.MustCompile(`\.goals\b`)
+	elixirTransitionsRefRe = regexp.MustCompile(`(?:\.transitions\b|:transitions\b|"transitions")`)
+	elixirActivityOnlyRe   = regexp.MustCompile(`\.operator\s*==\s*:activity\b.*\band\b.*\.operator\s*==\s*:activity\b`)
+	elixirMapPutNewRe      = regexp.MustCompile(`\bMap\.put_new\s*\(`)
+	elixirNilTupleOkSameRe = regexp.MustCompile(`^\s*\{\s*(?:nil\s*,\s*(?:_|nil)|_\s*,\s*nil)\s*\}\s*->\s*:ok\b`)
+	elixirNilTupleArrowRe  = regexp.MustCompile(`^\s*\{\s*(?:nil\s*,\s*(?:_|nil)|_\s*,\s*nil)\s*\}\s*->\s*$`)
+	elixirBareOkRe         = regexp.MustCompile(`^\s*:ok\s*$`)
+	elixirKeywordGetOptsRe = regexp.MustCompile(`\bKeyword\.get\s*\(\s*opts\b`)
+	elixirBareNilOkSameRe  = regexp.MustCompile(`^\s*nil\s*->\s*:ok\b`)
+	elixirBareNilArrowRe   = regexp.MustCompile(`^\s*nil\s*->\s*$`)
+	elixirDoTokenRe        = regexp.MustCompile(`\bdo\b`)
+	elixirFnTokenRe        = regexp.MustCompile(`\bfn\b`)
+	elixirEndTokenRe       = regexp.MustCompile(`\bend\b`)
+)
+
+var (
+	optionalSealHashRe = regexp.MustCompile(
+		`if\s+let\s+Some\s*\([^)]*\)\s*=\s*[^;\n]*\.get\s*\(\s*"[^"]*(?:manifest_body_sha(?:256|512)|graphlaw_rules_sha(?:256|512)|source_graph_sha(?:256|512)|_seal_sha(?:256|512))"`,
+	)
+	lineWideSuppressionRe = regexp.MustCompile(
+		`(?i)(?:\|\||=)\s*[\w.]+\.contains\s*\(\s*"(?:must not|do not claim|never claim|cannot be treated as verified|remain provisional|stays provisional)"\s*\)`,
+	)
+	continueStmtRe = regexp.MustCompile(`^\s*continue\s*;`)
+)
 
 // detector is the real, stateless implementation of llmcheat.Pattern for
 // this pattern. It holds no fields because Detect is a pure function of its
@@ -155,7 +188,234 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		i = end + 1
 	}
 
+	matches = append(matches, detectElixirVerifierInvariants(path, content, lines)...)
+
+	for i, raw := range lines {
+		if isComment[i] {
+			continue
+		}
+		if optionalSealHashRe.MatchString(raw) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  "governed-execution-integrity",
+				Path:      path,
+				Line:      uint(i + 1), //nolint:gosec
+				Message: fmt.Sprintf(
+					"seal digest lookup %q is conditional (if let Some); missing seal hash silently bypasses verification",
+					strings.TrimSpace(raw),
+				),
+				Severity: llmcheat.SeverityHigh,
+			})
+		}
+		if lineWideSuppressionRe.MatchString(raw) && hasNearbyContinue(lines, i, 6) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  "governed-execution-integrity",
+				Path:      path,
+				Line:      uint(i + 1), //nolint:gosec
+				Message: fmt.Sprintf(
+					"line-wide suppression predicate %q skips claim/invariant enforcement for the entire line via continue",
+					strings.TrimSpace(raw),
+				),
+				Severity: llmcheat.SeverityHigh,
+			})
+		}
+	}
+
 	return matches
+}
+
+func hasNearbyContinue(lines []string, from, window int) bool {
+	end := from + window
+	if end >= len(lines) {
+		end = len(lines) - 1
+	}
+	for k := from; k <= end; k++ {
+		if continueStmtRe.MatchString(lines[k]) {
+			return true
+		}
+	}
+	return false
+}
+
+// detectElixirVerifierInvariants flags Elixir verifier/roundtrip functions
+// that omit critical declared invariants:
+//  1. verify_*roundtrip* comparing `.states` and `.goals` without `.transitions`;
+//  2. verify_*powl*/ocel*/roundtrip* checking only leaf `:activity` nodes or
+//     tracking first occurrences only with `Map.put_new`;
+//  3. validate_*/verify_* failing open by returning `:ok` when verification
+//     opts match `{nil, _}` / `{_, nil}` / `{nil, nil}` (or unguarded `nil`
+//     from `Keyword.get(opts, ...)`).
+func detectElixirVerifierInvariants(path string, content []byte, lines []string) []llmcheat.Match {
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext != ".ex" && ext != ".exs" && !strings.Contains(string(content), "defmodule ") {
+		return nil
+	}
+
+	var matches []llmcheat.Match
+	for i := 0; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		m := elixirDefAnyRe.FindStringSubmatch(lines[i])
+		if m == nil {
+			continue
+		}
+		fnName := m[1]
+		isRoundtrip := elixirRoundtripDefRe.MatchString(fnName)
+		isPowlOcel := elixirPowlOcelDefRe.MatchString(fnName)
+		isValidateVerify := elixirValidateVerifyRe.MatchString(fnName)
+		if !isRoundtrip && !isPowlOcel && !isValidateVerify {
+			continue
+		}
+
+		end := findElixirBlockEnd(lines, i)
+		if end <= i {
+			continue
+		}
+		bodyLines := lines[i+1 : end]
+		bodyText := strings.Join(bodyLines, "\n")
+
+		if isRoundtrip && elixirStatesRefRe.MatchString(bodyText) && elixirGoalsRefRe.MatchString(bodyText) &&
+			!elixirTransitionsRefRe.MatchString(bodyText) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1), //nolint:gosec // line index bounded by len(lines)
+				Message: fmt.Sprintf(
+					"%s checks `.states` and `.goals` equality during roundtrip verification without comparing `.transitions`",
+					fnName,
+				),
+				Severity: llmcheat.SeverityHigh,
+			})
+		}
+
+		if isPowlOcel {
+			for j, bl := range bodyLines {
+				code := stripElixirComment(bl)
+				if elixirActivityOnlyRe.MatchString(code) {
+					matches = append(matches, llmcheat.Match{
+						PatternID: patternID,
+						Category:  patternCategory,
+						Path:      path,
+						Line:      uint(i + 1 + j + 1), //nolint:gosec // line index bounded by len(lines)
+						Message: fmt.Sprintf(
+							"%s restricts comparison to leaf `:activity` nodes, silently ignoring composite POWL children",
+							fnName,
+						),
+						Severity: llmcheat.SeverityHigh,
+					})
+				}
+				if elixirMapPutNewRe.MatchString(code) {
+					matches = append(matches, llmcheat.Match{
+						PatternID: patternID,
+						Category:  patternCategory,
+						Path:      path,
+						Line:      uint(i + 1 + j + 1), //nolint:gosec // line index bounded by len(lines)
+						Message: fmt.Sprintf(
+							"%s uses `Map.put_new/3` which records only the first occurrence and drops repeated events in loops/retries",
+							fnName,
+						),
+						Severity: llmcheat.SeverityHigh,
+					})
+				}
+			}
+		}
+
+		if isValidateVerify {
+			usesKeywordGetOpts := elixirKeywordGetOptsRe.MatchString(bodyText)
+			for j := 0; j < len(bodyLines); j++ {
+				code := stripElixirComment(bodyLines[j])
+				lineNo := uint(i + 1 + j + 1) //nolint:gosec // line index bounded by len(lines)
+				nextOk := nextNonBlankMatches(bodyLines, j+1, elixirBareOkRe)
+
+				if elixirNilTupleOkSameRe.MatchString(code) || (elixirNilTupleArrowRe.MatchString(code) && nextOk) {
+					matches = append(matches, llmcheat.Match{
+						PatternID: patternID,
+						Category:  patternCategory,
+						Path:      path,
+						Line:      lineNo,
+						Message: fmt.Sprintf(
+							"%s fails open by returning `:ok` when verification opts match a nil tuple (%s)",
+							fnName, strings.TrimSpace(code),
+						),
+						Severity: llmcheat.SeverityHigh,
+					})
+				} else if usesKeywordGetOpts && (elixirBareNilOkSameRe.MatchString(code) || (elixirBareNilArrowRe.MatchString(code) && nextOk)) {
+					matches = append(matches, llmcheat.Match{
+						PatternID: patternID,
+						Category:  patternCategory,
+						Path:      path,
+						Line:      lineNo,
+						Message: fmt.Sprintf(
+							"%s fails open by returning `:ok` on an unguarded `nil` opt from Keyword.get(opts, ...)",
+							fnName,
+						),
+						Severity: llmcheat.SeverityHigh,
+					})
+				}
+			}
+		}
+	}
+
+	return matches
+}
+
+func nextNonBlankMatches(lines []string, start int, re *regexp.Regexp) bool {
+	for j := start; j < len(lines); j++ {
+		t := strings.TrimSpace(lines[j])
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		return re.MatchString(stripElixirComment(lines[j]))
+	}
+	return false
+}
+
+func findElixirBlockEnd(lines []string, defLineIdx int) int {
+	if strings.Contains(lines[defLineIdx], ", do:") {
+		return defLineIdx
+	}
+	depth := 0
+	sawOpen := false
+	for i := defLineIdx; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		code := stripElixirComment(lines[i])
+		cleaned := strings.ReplaceAll(code, "do:", "   ")
+		opens := len(elixirDoTokenRe.FindAllStringIndex(cleaned, -1)) + len(elixirFnTokenRe.FindAllStringIndex(cleaned, -1))
+		closes := len(elixirEndTokenRe.FindAllStringIndex(cleaned, -1))
+		if opens > 0 {
+			sawOpen = true
+		}
+		depth += opens - closes
+		if sawOpen && depth <= 0 {
+			return i
+		}
+	}
+	return -1
+}
+
+func stripElixirComment(line string) string {
+	inSingle, inDouble := false, false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == '\\' && (inSingle || inDouble) && i+1 < len(line):
+			i++
+		case c == '\'' && !inDouble:
+			inSingle = !inSingle
+		case c == '"' && !inSingle:
+			inDouble = !inDouble
+		case c == '#' && !inSingle && !inDouble:
+			return line[:i]
+		}
+	}
+	return line
 }
 
 // nextCodeLine returns the index of the first non-blank, non-comment line

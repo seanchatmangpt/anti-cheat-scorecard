@@ -68,7 +68,10 @@ var (
 	// whitespace-trim variant) and captures varname. It deliberately does
 	// not require a matching `%}` on the same line — the RHS expression is
 	// irrelevant, only that varname was defined somewhere in the file.
-	setRe = regexp.MustCompile(`\{%-?\s*set\s+([A-Za-z_][A-Za-z0-9_]*)\s*=`)
+	setRe    = regexp.MustCompile(`\{%-?\s*set\s+([A-Za-z_][A-Za-z0-9_]*)\s*=`)
+	forVarRe = regexp.MustCompile(`\{%-?\s*for\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)?)\s+in\b`)
+	macroRe  = regexp.MustCompile(`\{%-?\s*macro\s+[A-Za-z_][A-Za-z0-9_]*\s*\(([^)]*)\)`)
+	identRe  = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)`)
 
 	// varRe matches the two token shapes named in this pattern's
 	// description: a bare `{{ varname` and a dotted `{{ varname.field`
@@ -104,7 +107,7 @@ func (d detector) Detect(path string, content []byte) []llmcheat.Match {
 		return nil
 	}
 
-	defined := collectSetVariables(content)
+	defined := collectDefinedVariables(content)
 
 	var matches []llmcheat.Match
 	scanner := bufio.NewScanner(bytes.NewReader(content))
@@ -133,8 +136,8 @@ func (d detector) Detect(path string, content []byte) []llmcheat.Match {
 				Path:      path,
 				Line:      lineNo,
 				Message: `template variable "` + name + `" is referenced in a {{ }} expression but has no ` +
-					`corresponding {% set ` + name + ` = %} anywhere in this file and is not a known Tera ` +
-					`builtin or conventional context variable`,
+					`corresponding {% set %}, {% for %}, or {% macro %} binding in this file and is not a known Tera ` +
+					`builtin or paired SPARQL query binding`,
 				Severity: llmcheat.SeverityMedium,
 			})
 		}
@@ -143,12 +146,64 @@ func (d detector) Detect(path string, content []byte) []llmcheat.Match {
 	return matches
 }
 
-// collectSetVariables returns the set of variable names defined anywhere in
-// content via a `{% set varname = %}` tag.
-func collectSetVariables(content []byte) map[string]bool {
+// collectDefinedVariables returns every variable name locally bound in
+// content via {% set %}, {% for ... in %}, or {% macro name(...) %}.
+func collectDefinedVariables(content []byte) map[string]bool {
 	defined := map[string]bool{}
 	for _, m := range setRe.FindAllSubmatch(content, -1) {
 		defined[string(m[1])] = true
 	}
+	for _, m := range forVarRe.FindAllSubmatch(content, -1) {
+		for _, part := range strings.Split(string(m[1]), ",") {
+			if name := strings.TrimSpace(part); name != "" {
+				defined[name] = true
+			}
+		}
+	}
+	for _, m := range macroRe.FindAllSubmatch(content, -1) {
+		for _, part := range splitTopLevel(string(m[1]), ',') {
+			part = strings.TrimSpace(part)
+			if im := identRe.FindStringSubmatch(part); im != nil {
+				defined[im[1]] = true
+			}
+		}
+	}
 	return defined
+}
+
+// splitTopLevel splits s on sep outside quoted strings and nested parens/brackets.
+func splitTopLevel(s string, sep rune) []string {
+	var out []string
+	var start, depth int
+	var quote rune
+	escaped := false
+	for i, r := range s {
+		if quote != 0 {
+			if escaped {
+				escaped = false
+			} else if r == '\\' {
+				escaped = true
+			} else if r == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch r {
+		case '"', '\'':
+			quote = r
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if r == sep && depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	out = append(out, s[start:])
+	return out
 }

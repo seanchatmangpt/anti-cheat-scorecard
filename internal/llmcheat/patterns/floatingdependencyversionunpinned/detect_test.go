@@ -325,6 +325,61 @@ func TestDetect_GoMod_Clean_ProducesZeroMatches(t *testing.T) {
 	}
 }
 
+// ---- mix.exs (Elixir Mix) ------------------------------------------------
+
+const mixExsDirty = `defmodule AshPPlan.MixProject do
+  use Mix.Project
+
+  defp full_deps do
+    [
+      {:ash, "~> 3.0 and >= 3.38.0"},
+      {:db_connection, ">= 2.10.3 and < 3.0.0"},
+      {:reactor_process, path: "vendor/reactor_process", only: [:dev, :test]},
+      # SWAP_TO_HEX_ON_RELEASE: {:ash_ex4pm, ">= 26.11.10", only: [:dev, :test]}
+      {:ggen_igniter, ">= 26.9.31", only: [:dev, :test], runtime: false},
+      {:ex_doc, ">= 0.0.0", only: :dev, runtime: false},
+      {:foo, "> 1.0.0"},
+      {:bar, ">= 1.0.0 and < 2.0.0 or >= 3.0.0"},
+      {:jason, "~> 1.4"},
+      {:pinned_pkg, "== 26.10.2"}
+    ]
+  end
+end
+`
+
+func TestDetect_MixExs_Dirty_FlagsUnboundedConstraints(t *testing.T) {
+	got := detector{}.Detect("mix.exs", []byte(mixExsDirty))
+	// lines: 10 (ggen_igniter >= 26.9.31), 11 (ex_doc >= 0.0.0),
+	// 12 (foo > 1.0.0), 13 (bar trailing unbounded >= 3.0.0).
+	// Bounded (~>, and <, ==), path dep, and commented line must NOT match.
+	assertLines(t, got, []uint{10, 11, 12, 13})
+	for _, m := range got {
+		assertCommonFields(t, m, "mix.exs")
+	}
+}
+
+const mixExsClean = `defmodule AshPPlan.MixProject do
+  use Mix.Project
+
+  defp deps do
+    [
+      {:ggen_igniter, "~> 26.10.2", only: [:dev, :test], runtime: false},
+      {:ex_doc, "== 0.40.4", only: :dev, runtime: false},
+      {:ash, "~> 3.0 and >= 3.38.0"},
+      {:db_connection, ">= 2.10.3 and < 3.0.0"},
+      {:reactor_process, path: "vendor/reactor_process"}
+    ]
+  end
+end
+`
+
+func TestDetect_MixExs_Clean_ProducesZeroMatches(t *testing.T) {
+	got := detector{}.Detect("mix.exs", []byte(mixExsClean))
+	if len(got) != 0 {
+		t.Fatalf("Detect() = %d matches, want 0; matches: %+v", len(got), got)
+	}
+}
+
 // ---- dispatch gating: irrelevant filenames are never scanned -----------
 
 func TestDetect_IrrelevantFilename_ProducesZeroMatchesEvenWithFloatingShapedContent(t *testing.T) {

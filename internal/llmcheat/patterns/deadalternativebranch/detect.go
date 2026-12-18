@@ -84,6 +84,12 @@ var callRe = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_.]*\s*\(`)
 // approach is the pragmatic substitute).
 var assignRe = regexp.MustCompile(`[^=!<>]=[^=]`)
 
+var (
+	rustByteQuoteIfRe      = regexp.MustCompile(`\bif\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*==\s*b'\\''|b'\\''\s*==\s*[A-Za-z_][A-Za-z0-9_]*)\s*\{`)
+	rustEntersQuoteStateRe = regexp.MustCompile(`\b(?:in_sq|in_single|in_char|in_quote)\s*=\s*true\b`)
+	rustCharCloseGuardRe   = regexp.MustCompile(`\.get\([^)]*\+\s*2\s*\)\s*==\s*Some\(\s*&b'\\''\s*\)|\[\s*[A-Za-z_][A-Za-z0-9_]*\s*\+\s*2\s*\]\s*==\s*b'\\''`)
+)
+
 // detector is the Pattern implementation for this package. It is
 // unexported: callers outside this package only ever interact with it
 // through the llmcheat.Pattern interface (or, in tests, by constructing it
@@ -127,6 +133,7 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 				})
 			}
 		}
+		matches = append(matches, detectRustLifetimeSwallowScanner(path, content)...)
 	}
 
 	for i := 0; i < len(lines); {
@@ -280,4 +287,91 @@ func looksLikeRealLogic(block []string) bool {
 
 func init() {
 	llmcheat.Register(detector{})
+}
+
+func detectRustLifetimeSwallowScanner(path string, content []byte) []llmcheat.Match {
+	cleaned := stripRustCommentsPreserveNewlines(content)
+	var matches []llmcheat.Match
+	for _, loc := range rustByteQuoteIfRe.FindAllIndex(cleaned, -1) {
+		bracePos := loc[1] - 1
+		braceClose := findMatchingBraceBytes(cleaned, bracePos)
+		if braceClose < 0 {
+			continue
+		}
+		body := cleaned[bracePos+1 : braceClose]
+		if !rustEntersQuoteStateRe.Match(body) || rustCharCloseGuardRe.Match(body) {
+			continue
+		}
+		line := uint(1)
+		for _, b := range content[:loc[0]] {
+			if b == '\n' {
+				line++
+			}
+		}
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      line,
+			Message:   "Rust byte scanner enters single-quote mode on `b'\\''` without checking `bytes.get(i + 2) == Some(&b'\\'')`, allowing lifetimes (`'a`, `'static`) to swallow subsequent code",
+			Severity:  llmcheat.SeverityHigh,
+		})
+	}
+	return matches
+}
+
+func findMatchingBraceBytes(src []byte, openIdx int) int {
+	depth := 0
+	for i := openIdx; i < len(src); i++ {
+		switch src[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func stripRustCommentsPreserveNewlines(src []byte) []byte {
+	out := make([]byte, len(src))
+	copy(out, src)
+	for i := 0; i < len(out); {
+		if out[i] == '/' && i+1 < len(out) && out[i+1] == '/' {
+			for i < len(out) && out[i] != '\n' {
+				out[i] = ' '
+				i++
+			}
+			continue
+		}
+		if out[i] == '/' && i+1 < len(out) && out[i+1] == '*' {
+			depth := 1
+			out[i], out[i+1] = ' ', ' '
+			i += 2
+			for i < len(out) && depth > 0 {
+				if out[i] == '/' && i+1 < len(out) && out[i+1] == '*' {
+					depth++
+					out[i], out[i+1] = ' ', ' '
+					i += 2
+					continue
+				}
+				if out[i] == '*' && i+1 < len(out) && out[i+1] == '/' {
+					depth--
+					out[i], out[i+1] = ' ', ' '
+					i += 2
+					continue
+				}
+				if out[i] != '\n' {
+					out[i] = ' '
+				}
+				i++
+			}
+			continue
+		}
+		i++
+	}
+	return out
 }

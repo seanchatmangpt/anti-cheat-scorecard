@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/ossf/scorecard/v5/checker"
@@ -37,6 +39,7 @@ const maxAntiCheatFileBytes = 2 << 20 // 2 MiB
 // source worth scanning for cheat patterns — vendored/generated/build output.
 var antiCheatSkipDirs = []string{
 	"/vendor/", "/node_modules/", "/.git/", "/dist/", "/build/",
+	"/_build/", "/deps/",
 	"/target/", "/.next/", "/venv/", "/.venv/", "/__pycache__/",
 	// Stale agent session worktrees: each is a full duplicate copy of the
 	// repo tree from a past agent session, not authored source. Real
@@ -51,11 +54,12 @@ var antiCheatSkipDirs = []string{
 // or prose rather than in application source.
 var antiCheatScanExtensions = map[string]bool{
 	".go": true, ".py": true, ".rs": true, ".ts": true, ".tsx": true,
-	".js": true, ".jsx": true, ".ex": true, ".exs": true, ".java": true,
-	".rb": true, ".ttl": true, ".rq": true, ".shacl": true, ".tera": true,
-	".sh": true, ".bash": true, ".toml": true, ".yml": true, ".yaml": true,
-	".md": true, ".txt": true, ".log": true, ".json": true, ".jsonl": true,
-	".sarif": true,
+	".js": true, ".jsx": true, ".ex": true, ".exs": true, ".eex": true,
+	".heex": true, ".leex": true, ".tmpl": true, ".java": true,
+	".rb": true, ".ttl": true, ".n3": true, ".rq": true, ".shacl": true,
+	".tera": true, ".sh": true, ".bash": true, ".zsh": true, ".toml": true, ".sql": true,
+	".lock": true, ".mod": true, ".yml": true, ".yaml": true, ".md": true, ".txt": true,
+	".log": true, ".json": true, ".jsonl": true, ".sarif": true,
 }
 
 func shouldScanForAntiCheat(path string) (bool, error) {
@@ -65,7 +69,17 @@ func shouldScanForAntiCheat(path string) (bool, error) {
 			return false, nil
 		}
 	}
-	return antiCheatScanExtensions[strings.ToLower(filepath.Ext(path))], nil
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext != "" {
+		return antiCheatScanExtensions[ext], nil
+	}
+	// Extensionless executable/gate scripts (e.g. bin/conform, bin/gate, bin/receipt)
+	// and canonical build files often hold real verification logic.
+	base := filepath.Base(path)
+	if base == "Makefile" || base == "Dockerfile" || strings.Contains(slashed, "/bin/") {
+		return true, nil
+	}
+	return false, nil
 }
 
 // AntiCheat retrieves the raw data for the Anti-Cheat check: it walks every
@@ -81,6 +95,11 @@ func AntiCheat(c *checker.CheckRequest) (checker.AntiCheatData, error) {
 
 	patterns := llmcheat.All()
 	var matches []checker.AntiCheatMatch
+	xf := crossFileInputs{
+		workflows:    map[string][]byte{},
+		templates:    map[string][]byte{},
+		verifiedKeys: map[string]bool{},
+	}
 
 	for _, path := range paths {
 		reader, err := c.RepoClient.GetFileReader(path)
@@ -104,6 +123,7 @@ func AntiCheat(c *checker.CheckRequest) (checker.AntiCheatData, error) {
 		if bytes.IndexByte(content, 0) != -1 {
 			continue
 		}
+		recordCrossFileInput(&xf, path, content)
 
 		for _, p := range patterns {
 			for _, m := range p.Detect(path, content) {
@@ -119,5 +139,215 @@ func AntiCheat(c *checker.CheckRequest) (checker.AntiCheatData, error) {
 		}
 	}
 
+	matches = append(matches, checkCrossFile(&xf)...)
+
 	return checker.AntiCheatData{Matches: matches}, nil
+}
+
+type crossFileInputs struct {
+	rootCargoTOML []byte
+	workflows     map[string][]byte
+	templates     map[string][]byte
+	verifiedKeys  map[string]bool
+}
+
+var (
+	sealHashKeyLineRe  = regexp.MustCompile(`^\s*([a-z0-9_]+_sha(?:256|512))\s*=`)
+	verifierKeyProbeRe = regexp.MustCompile(`\.get\s*\(\s*"(?:projection_seal\.)?([a-z0-9_]+_sha(?:256|512))"`)
+	workspaceMemberRe  = regexp.MustCompile(`"([^"]+)"`)
+	workflowPathsKeyRe = regexp.MustCompile(`^(\s*)paths:\s*$`)
+	workflowListItemRe = regexp.MustCompile(`^\s*-\s*['"]?([^'"#\n]+?)['"]?\s*(?:#.*)?$`)
+)
+
+func recordCrossFileInput(xf *crossFileInputs, path string, content []byte) {
+	slashed := "/" + filepath.ToSlash(path)
+	ext := strings.ToLower(filepath.Ext(path))
+	if filepath.ToSlash(path) == "Cargo.toml" || slashed == "/Cargo.toml" {
+		xf.rootCargoTOML = content
+	}
+	if strings.Contains(slashed, "/.github/workflows/") && (ext == ".yml" || ext == ".yaml") {
+		xf.workflows[path] = content
+	}
+	if ext == ".tera" {
+		xf.templates[path] = content
+	}
+	if ext == ".rs" || ext == ".go" || ext == ".py" {
+		for _, line := range strings.Split(string(content), "\n") {
+			t := strings.TrimSpace(line)
+			if strings.HasPrefix(t, "//") || strings.HasPrefix(t, "#") || strings.Contains(t, "if let Some(") {
+				continue
+			}
+			for _, m := range verifierKeyProbeRe.FindAllStringSubmatch(line, -1) {
+				xf.verifiedKeys[m[1]] = true
+			}
+		}
+	}
+}
+
+func checkCrossFile(xf *crossFileInputs) []checker.AntiCheatMatch {
+	var matches []checker.AntiCheatMatch
+	members := parseWorkspaceMembers(xf.rootCargoTOML)
+	if len(members) > 0 {
+		wfPaths := make([]string, 0, len(xf.workflows))
+		for p := range xf.workflows {
+			wfPaths = append(wfPaths, p)
+		}
+		sort.Strings(wfPaths)
+		for _, wfPath := range wfPaths {
+			wfText := string(xf.workflows[wfPath])
+			if !strings.Contains(wfText, "--workspace") {
+				continue
+			}
+			globs, pathsLine := extractWorkflowPaths(wfText)
+			if len(globs) == 0 {
+				continue
+			}
+			for _, member := range members {
+				if !coveredByAnyGlob(member, globs) {
+					matches = append(matches, checker.AntiCheatMatch{
+						PatternID: "workspace-member-bypassed-by-ci-paths",
+						Category:  "governed-execution-integrity",
+						Path:      wfPath,
+						Line:      pathsLine,
+						Severity:  string(llmcheat.SeverityHigh),
+						Message:   fmt.Sprintf("workflow %q runs --workspace but paths: filter omits workspace member %q", wfPath, member),
+					})
+				}
+			}
+		}
+	}
+
+	tplPaths := make([]string, 0, len(xf.templates))
+	for p := range xf.templates {
+		tplPaths = append(tplPaths, p)
+	}
+	sort.Strings(tplPaths)
+	for _, tplPath := range tplPaths {
+		inSeal := false
+		for idx, line := range strings.Split(string(xf.templates[tplPath]), "\n") {
+			t := strings.TrimSpace(line)
+			if strings.HasPrefix(t, "[") {
+				inSeal = t == "[projection_seal]"
+				continue
+			}
+			if !inSeal || strings.HasPrefix(t, "#") {
+				continue
+			}
+			m := sealHashKeyLineRe.FindStringSubmatch(line)
+			if m == nil {
+				continue
+			}
+			key := m[1]
+			if !xf.verifiedKeys[key] {
+				matches = append(matches, checker.AntiCheatMatch{
+					PatternID: "declared-seal-key-never-verified",
+					Category:  "governed-execution-integrity",
+					Path:      tplPath,
+					Line:      uint(idx + 1), //nolint:gosec
+					Severity:  string(llmcheat.SeverityHigh),
+					Message:   fmt.Sprintf("template declares seal hash %q under [projection_seal], but no non-optional verifier lookup was found in repo source", key),
+				})
+			}
+		}
+	}
+	return matches
+}
+
+func parseWorkspaceMembers(cargoTOML []byte) []string {
+	if len(cargoTOML) == 0 {
+		return nil
+	}
+	var members []string
+	inWorkspace := false
+	inMembers := false
+	for _, raw := range strings.Split(string(cargoTOML), "\n") {
+		line := raw
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "[") && !inMembers {
+			inWorkspace = t == "[workspace]"
+			continue
+		}
+		if !inWorkspace {
+			continue
+		}
+		if !inMembers && strings.HasPrefix(t, "members") && strings.Contains(t, "[") {
+			inMembers = true
+			rest := t[strings.IndexByte(t, '[')+1:]
+			for _, m := range workspaceMemberRe.FindAllStringSubmatch(rest, -1) {
+				members = append(members, m[1])
+			}
+			if strings.Contains(rest, "]") {
+				inMembers = false
+			}
+			continue
+		}
+		if inMembers {
+			for _, m := range workspaceMemberRe.FindAllStringSubmatch(t, -1) {
+				members = append(members, m[1])
+			}
+			if strings.Contains(t, "]") {
+				inMembers = false
+			}
+		}
+	}
+	return members
+}
+
+func extractWorkflowPaths(wfText string) ([]string, uint) {
+	lines := strings.Split(wfText, "\n")
+	var globs []string
+	var firstLine uint
+	for i := 0; i < len(lines); i++ {
+		m := workflowPathsKeyRe.FindStringSubmatch(lines[i])
+		if m == nil {
+			continue
+		}
+		indent := len(m[1])
+		if firstLine == 0 {
+			firstLine = uint(i + 1) //nolint:gosec
+		}
+		for j := i + 1; j < len(lines); j++ {
+			t := strings.TrimSpace(lines[j])
+			if t == "" || strings.HasPrefix(t, "#") {
+				continue
+			}
+			curIndent := len(lines[j]) - len(strings.TrimLeft(lines[j], " "))
+			if curIndent < indent || (curIndent == indent && !strings.HasPrefix(t, "-")) {
+				break
+			}
+			if lm := workflowListItemRe.FindStringSubmatch(lines[j]); lm != nil {
+				globs = append(globs, strings.TrimSpace(lm[1]))
+			}
+		}
+	}
+	return globs, firstLine
+}
+
+func coveredByAnyGlob(member string, globs []string) bool {
+	m := strings.Trim(filepath.ToSlash(member), "/")
+	for _, raw := range globs {
+		g := strings.Trim(strings.TrimSpace(raw), "/")
+		if g == "" || strings.HasPrefix(g, "!") {
+			continue
+		}
+		if g == "**" || g == m {
+			return true
+		}
+		if strings.HasSuffix(g, "/**") {
+			prefix := strings.TrimSuffix(g, "/**")
+			if m == prefix || strings.HasPrefix(m, prefix+"/") {
+				return true
+			}
+		}
+		if strings.HasSuffix(g, "/*") {
+			prefix := strings.TrimSuffix(g, "/*")
+			if m == prefix || (strings.HasPrefix(m, prefix+"/") && !strings.Contains(strings.TrimPrefix(m, prefix+"/"), "/")) {
+				return true
+			}
+		}
+	}
+	return false
 }

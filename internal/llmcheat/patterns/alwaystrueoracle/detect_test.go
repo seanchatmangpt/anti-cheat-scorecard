@@ -280,3 +280,265 @@ func TestID_And_Category(t *testing.T) {
 		t.Errorf("Category() = %q, want %q", got, "test-integrity-violation")
 	}
 }
+
+// --- ash_pplan witnesses: anti-vacuity, empty subset, ws stripping, verify/1, Codec.refuse ---
+
+func TestDetect_AntiVacuityZeroFire_PositiveAndNegative(t *testing.T) {
+	d := detector{}
+
+	dirty := `test "anti-vacuity: the kill fires for a workflow" do
+  killed = Harness.run(%{scenario | ops: [{:kill, :after_claim, 1}]})
+  unarmed = Harness.run(%{scenario | ops: [:attempt]})
+  assert killed.fired in [0, 1]
+  assert unarmed.fired == 0
+  assert killed.final_status == :completed
+end
+`
+	matches := d.Detect("priv/ggen/pack/templates/kill_matrix.exs.eex", []byte(dirty))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 match for `assert killed.fired in [0, 1]`, got %d: %+v", len(matches), matches)
+	}
+	if matches[0].Line != 4 || matches[0].Severity != llmcheat.SeverityHigh {
+		t.Errorf("unexpected match: %+v", matches[0])
+	}
+
+	clean := `test "anti-vacuity: the kill fires for a workflow" do
+  killed = Harness.run(%{scenario | ops: [{:kill, :after_claim, 1}]})
+  unarmed = Harness.run(%{scenario | ops: [:attempt]})
+  assert killed.fired == 1
+  assert unarmed.fired == 0
+  assert killed.final_status == :completed
+end
+`
+	if got := d.Detect("test/durable/chaos/kill_after_claim_test.exs", []byte(clean)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for `assert killed.fired == 1`, got %+v", got)
+	}
+}
+
+func TestDetect_PythonEmptySubsetGate_PositiveAndNegative(t *testing.T) {
+	d := detector{}
+
+	dirty := `#!/usr/bin/env bash
+python3 - <<'PY'
+if proc.returncode not in (0, 1):
+    verdict, reason = "FAIL", "invalid invocation"
+elif proc.returncode == 1 and not (
+    verdict == "WHITELISTED (format-only)" and categories <= {"output state changed"}
+):
+    verdict, reason = "FAIL", "official replay drift"
+PY
+`
+	matches := d.Detect("bin/ggen-replay-court", []byte(dirty))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 match for unguarded subset gate, got %d: %+v", len(matches), matches)
+	}
+	if matches[0].Line != 6 || matches[0].Severity != llmcheat.SeverityHigh {
+		t.Errorf("unexpected match: %+v", matches[0])
+	}
+
+	cleanEq := `#!/usr/bin/env bash
+python3 - <<'PY'
+elif proc.returncode == 1 and not (
+    verdict == "WHITELISTED (format-only)" and categories == {"output state changed"}
+):
+    verdict, reason = "FAIL", "official replay drift"
+PY
+`
+	if got := d.Detect("bin/ggen-replay-court", []byte(cleanEq)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for exact set equality, got %+v", got)
+	}
+
+	cleanGuarded := `def check(categories):
+    return categories and categories <= {"output state changed"}
+`
+	if got := d.Detect("gate.py", []byte(cleanGuarded)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for non-empty guarded subset, got %+v", got)
+	}
+}
+
+func TestDetect_WhitespaceStrippingInGate_PositiveAndNegative(t *testing.T) {
+	d := detector{}
+
+	dirty := `def ws_pairs(pairs):
+    return [(p, b"".join(c.split()) if c is not None else None) for p, c in pairs]
+`
+	matches := d.Detect("bin/ggen-replay-court", []byte(dirty))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 match for byte whitespace stripping, got %d: %+v", len(matches), matches)
+	}
+	if matches[0].Line != 2 || matches[0].Severity != llmcheat.SeverityMedium {
+		t.Errorf("unexpected match: %+v", matches[0])
+	}
+
+	clean := `def aggregate(pairs):
+    return "\n".join(p + ":" + sha_hex(c) for p, c in sorted(pairs))
+`
+	if got := d.Detect("bin/ggen-replay-court", []byte(clean)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for raw byte hashing, got %+v", got)
+	}
+
+	// Non-gate string formatting must not trigger the contextual string rule.
+	cleanStringFmt := `def compact_label(name):
+    return "".join(name.split())
+`
+	if got := d.Detect("ui/labels.py", []byte(cleanStringFmt)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for non-gate string helper, got %+v", got)
+	}
+}
+
+func TestDetect_ElixirVerifyAndCodecRefuse_PositiveAndNegative(t *testing.T) {
+	d := detector{}
+
+	dirtyVerify := `defmodule FrontierEvidence do
+  def verify(%{} = envelope) do
+    claimed = Map.get(envelope, :artifact_hash)
+    computed = fingerprint(Map.delete(envelope, :artifact_hash))
+    if claimed == computed, do: {:ok, envelope}, else: {:refusal, :digest_mismatch}
+  end
+  def verify(_), do: {:refusal, :digest_mismatch}
+end
+`
+	matches := d.Detect("lib/ash_pplan/frontier_evidence.ex", []byte(dirtyVerify))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 match for verify/1 missing phase/standing/subject, got %d: %+v", len(matches), matches)
+	}
+	if matches[0].Line != 2 || matches[0].Severity != llmcheat.SeverityMedium {
+		t.Errorf("unexpected match: %+v", matches[0])
+	}
+
+	cleanVerify := `defmodule Standing.Chain do
+  def verify(chain) do
+    Enum.all?(chain, fn e ->
+      e.hash == digest(e) and e.phase in [:pending, :outcome] and e.standing == :neutral
+    end)
+  end
+end
+`
+	if got := d.Detect("lib/ash_pplan/standing/chain.ex", []byte(cleanVerify)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for verify/1 checking phase and standing, got %+v", got)
+	}
+
+	dirtyAlwaysOk := `defmodule StubVerifier do
+  def verify(receipt), do: :ok
+end
+`
+	if got := d.Detect("lib/stub_verifier.ex", []byte(dirtyAlwaysOk)); len(got) != 1 {
+		t.Fatalf("expected 1 match for Elixir always-ok verify/1, got %d: %+v", len(got), got)
+	}
+
+	dirtyCodecEcho := `test "refuses banned crypto" do
+  assert {:error, err} = Codec.refuse(0xE820, %{reason: :banned_crypto_alg})
+  assert err.code == 0xE820
+end
+`
+	matches = d.Detect("test/courts/planlaw_integration_court_test.exs", []byte(dirtyCodecEcho))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 match for Codec.refuse self-echo assertion, got %d: %+v", len(matches), matches)
+	}
+
+	cleanCodecCompare := `test "refuses banned crypto" do
+  assert {:error, err} = Verifier.check(bad_payload)
+  assert err == elem(Codec.refuse(0xE820, %{reason: :banned_crypto_alg}), 1)
+end
+`
+	if got := d.Detect("test/courts/planlaw_integration_court_test.exs", []byte(cleanCodecCompare)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for real verifier call compared against refusal, got %+v", got)
+	}
+}
+
+// --- graphlaw witnesses: GATE FAILURE exit 0, warm-cache fresh key ---
+
+func TestDetect_GateFailureWithoutExit_PositiveAndNegative(t *testing.T) {
+	d := detector{}
+
+	dirty := `fn main() {
+    let mut report = String::new();
+    let ok_all = false;
+    report.push_str(&format!(
+        "overall: {}\n",
+        if ok_all && e2e < 40_000.0 {
+            "ALL GATES PASS"
+        } else {
+            "GATE FAILURE"
+        }
+    ));
+    println!("{}", report);
+}
+`
+	matches := d.Detect("benches/statutory_boundary_50ms.rs", []byte(dirty))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 match for GATE FAILURE without non-zero exit, got %d: %+v", len(matches), matches)
+	}
+	if matches[0].Line != 9 || matches[0].Severity != llmcheat.SeverityHigh {
+		t.Errorf("unexpected match: %+v", matches[0])
+	}
+
+	clean := `fn main() {
+    let mut report = String::new();
+    let passed = false;
+    report.push_str(&format!(
+        "overall: {}\n",
+        if passed {
+            "ALL GATES PASS"
+        } else {
+            "GATE FAILURE"
+        }
+    ));
+    println!("{}", report);
+    if !passed {
+        std::process::exit(1);
+    }
+}
+`
+	if got := d.Detect("benches/statutory_boundary_50ms.rs", []byte(clean)); len(got) != 0 {
+		t.Fatalf("expected 0 matches when GATE FAILURE is paired with std::process::exit(1), got %+v", got)
+	}
+
+	cleanDoc := `# Report
+When the deadline is exceeded this prints "GATE FAILURE".
+`
+	if got := d.Detect("benches/reports/sub50ms_statutory_courts.md", []byte(cleanDoc)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for markdown doc mentioning GATE FAILURE, got %+v", got)
+	}
+}
+
+func TestDetect_WarmCacheFreshKey_PositiveAndNegative(t *testing.T) {
+	d := detector{}
+
+	dirty := `    // Leg 3 — reduce warm-cache: the last warm-stmt iteration stored a fresh
+    // entry; a plain re-eval consults without the engine.
+    let cache_iri = format!("urn:sieve:reduce-cache-{n}");
+    let mut lg = Leg::new();
+    lg.time(reduce_iters, || {
+        let r = db
+            .eval_ast_query(&cache_iri, &reduce, SUBJECT, VOCAB)
+            .expect("warm-cache consult");
+        std::hint::black_box(&r);
+    });
+    let hit = db
+        .eval_ast_query(&cache_iri, &reduce, SUBJECT, VOCAB)
+        .expect("warm-cache consult");
+    assert!(hit.cached, "warm-cache leg must be a consult hit");
+`
+	matches := d.Detect("benches/sieve_cliff.rs", []byte(dirty))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 match for warm-cache leg with fresh key and no in-loop hit assert, got %d: %+v", len(matches), matches)
+	}
+	if matches[0].Line != 3 || matches[0].Severity != llmcheat.SeverityHigh {
+		t.Errorf("unexpected match: %+v", matches[0])
+	}
+
+	cleanReused := `    // Leg 3 — reduce warm-cache: reuse warm_iri populated by warm-stmt.
+    let mut lg = Leg::new();
+    lg.time(reduce_iters, || {
+        let r = db
+            .eval_ast_query(&warm_iri, &reduce, SUBJECT, VOCAB)
+            .expect("warm-cache consult");
+        assert!(r.cached, "warm-cache leg must be a consult hit");
+        std::hint::black_box(&r);
+    });
+`
+	if got := d.Detect("benches/sieve_cliff.rs", []byte(cleanReused)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for warm-cache leg reusing warm_iri with in-loop assert, got %+v", got)
+	}
+}

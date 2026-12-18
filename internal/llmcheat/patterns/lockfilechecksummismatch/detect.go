@@ -31,6 +31,17 @@
 // takes in practice, and is what the pattern's own dirty/clean examples
 // exercise.
 //
+// It also handles algorithm-prefixed `sha256:<64hex>` / `sha1:<40hex>`
+// values (as used in ecosystem.lock.toml), scopes TOML `[section]` headers
+// as subjects when no `name = "..."` line is present (avoiding false
+// positives across distinct sections such as `[ggen_ecosystem]` vs
+// `[ggen_igniter]`), and detects duplicate Elixir `mix.lock` package entries
+// with conflicting inner or outer checksums.
+//
+// Cross-file metadata drift (e.g. ecosystem.lock.toml vs mix.exs/mix.lock)
+// cannot be checked here because llmcheat.Pattern.Detect is strictly a pure
+// single-file function (see internal/llmcheat/llmcheat.go).
+//
 // This pattern is not gated on filepath.Ext: its own description defines
 // applicability as "*.lock.toml, *.lock.json, OR containing
 // checksum/digest/sha256 keys" -- a strict filename allowlist would exclude
@@ -46,6 +57,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -62,12 +74,31 @@ const (
 // the subject that following checksum-shaped keys get attributed to.
 var nameLineRe = regexp.MustCompile(`(?i)^\s*"?name"?\s*[:=]\s*"([^"]*)"`)
 
+// versionLineRe matches a quoted "version" key assignment in TOML
+// (`version = "1.0.0"`) or JSON (`"version": "1.0.0"`). Requiring quotes
+// intentionally skips lockfile-format headers such as `version = 4` or
+// `"lockfileVersion": 3`.
+var versionLineRe = regexp.MustCompile(`(?i)^\s*"?version"?\s*[:=]\s*"([^"]*)"`)
+
+// tableHeaderRe matches a TOML array-of-tables header such as `[[package]]`,
+// which unconditionally separates one package record from the next.
+var tableHeaderRe = regexp.MustCompile(`^\s*\[\[[^\]]+\]\]\s*$`)
+
+// tomlSectionRe matches a single-bracket TOML table header such as
+// `[ggen_ecosystem]` or `[ggen_igniter]`, ignoring `[[array_of_tables]]`
+// headers and JSON arrays with quoted elements.
+var tomlSectionRe = regexp.MustCompile(`^\s*\[([A-Za-z0-9_.\-]+)\]\s*(?:#.*)?$`)
+
 // checksumLineRe matches a `key = "value"` / `"key": "value"` assignment
-// whose value is EXACTLY a 40-hex-char (sha1) or 64-hex-char (sha256)
-// string -- the closing quote must immediately follow the hex run, so a
-// shorter, longer, or non-hex value never matches. Group 1 is the raw key
-// name; group 2 is the hex value.
-var checksumLineRe = regexp.MustCompile(`(?i)^\s*"?([A-Za-z0-9_.\-]+)"?\s*[:=]\s*"([0-9a-fA-F]{40}|[0-9a-fA-F]{64})"`)
+// whose value is EXACTLY a bare 40-hex-char (sha1) / 64-hex-char (sha256)
+// string, or an algorithm-prefixed `sha1:<40hex>` / `sha256:<64hex>` string.
+// Group 1 is the raw key name; group 2 is the digest value.
+var checksumLineRe = regexp.MustCompile(`(?i)^\s*"?([A-Za-z0-9_.\-]+)"?\s*[:=]\s*"((?:sha256:[0-9a-fA-F]{64})|(?:sha1:[0-9a-fA-F]{40})|(?:[0-9a-fA-F]{64})|(?:[0-9a-fA-F]{40}))"`)
+
+// mixLockEntryRe matches one Hex package line in an Elixir mix.lock file:
+// `"pkg": {:hex, :pkg, "1.2.3", "<64hex-inner>", [...], [...], "hexpm", "<64hex-outer>"},`
+// (outer checksum is optional for older mix.lock formats).
+var mixLockEntryRe = regexp.MustCompile(`^\s*"([A-Za-z0-9_\-]+)"\s*:\s*\{\s*:hex\s*,\s*:[A-Za-z0-9_]+\s*,\s*"([^"]+)"\s*,\s*"([0-9a-fA-F]{64})"(?:[^}]*,\s*"([0-9a-fA-F]{64})"\s*\})?`)
 
 // checksumKeyWords is what a key name must contain (case-insensitively) for
 // its hex-shaped value to be treated as a checksum/digest field at all, per
@@ -85,6 +116,7 @@ type entry struct {
 type group struct {
 	key     string
 	subject string
+	version string
 	entries []entry
 }
 
@@ -118,7 +150,7 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		return nil
 	}
 
-	groups, order := collectGroups(content)
+	groups, order := collectGroups(path, content)
 
 	var matches []llmcheat.Match
 	for _, gk := range order {
@@ -136,7 +168,7 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 				Category:  category,
 				Path:      path,
 				Line:      e.line,
-				Message:   mismatchMessage(g.key, g.subject, baseline, e),
+				Message:   mismatchMessage(g.key, g.subject, g.version, baseline, e),
 				Severity:  llmcheat.SeverityHigh,
 			})
 		}
@@ -149,11 +181,44 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 // subject) group with two or more checksum-shaped entries, plus the group
 // keys in first-seen order (so Detect's output is deterministic and does
 // not depend on Go's randomized map iteration order).
-func collectGroups(content []byte) (map[string]*group, []string) {
+type pendingEntry struct {
+	key    string
+	hexRaw string
+	line   uint
+}
+
+type record struct {
+	name       string
+	version    string
+	hasName    bool
+	hasVersion bool
+	checksums  []pendingEntry
+}
+
+func collectGroups(path string, content []byte) (map[string]*group, []string) {
 	groups := map[string]*group{}
 	var order []string
+	var rec record
 
-	var subject string
+	addToGroup := func(key, subject, version, hexRaw string, lineNo uint) {
+		gk := key + "\x00" + subject + "\x00" + version
+		g, ok := groups[gk]
+		if !ok {
+			g = &group{key: key, subject: subject, version: version}
+			groups[gk] = g
+			order = append(order, gk)
+		}
+		g.entries = append(g.entries, entry{hexRaw: hexRaw, line: lineNo})
+	}
+
+	flush := func() {
+		for _, pe := range rec.checksums {
+			addToGroup(pe.key, rec.name, rec.version, pe.hexRaw, pe.line)
+		}
+		rec = record{}
+	}
+
+	isMixLock := strings.EqualFold(filepath.Base(path), "mix.lock")
 
 	scanner := bufio.NewScanner(bytes.NewReader(content))
 	// Allow long lines (e.g. minified/generated content) without the
@@ -165,8 +230,44 @@ func collectGroups(content []byte) (map[string]*group, []string) {
 		lineNo++
 		line := scanner.Text()
 
+		if isMixLock {
+			if mm := mixLockEntryRe.FindStringSubmatch(line); mm != nil {
+				pkg, inner, outer := mm[1], mm[3], mm[4]
+				addToGroup("mix.lock:checksum", pkg, "", inner, lineNo)
+				if outer != "" {
+					addToGroup("mix.lock:outer_checksum", pkg, "", outer, lineNo)
+				}
+				continue
+			}
+		}
+
+		if tableHeaderRe.MatchString(line) {
+			flush()
+			continue
+		}
+
+		if sm := tomlSectionRe.FindStringSubmatch(line); sm != nil {
+			flush()
+			rec.name = sm[1]
+			rec.hasName = true
+			continue
+		}
+
 		if m := nameLineRe.FindStringSubmatch(line); m != nil {
-			subject = m[1]
+			if rec.hasName || len(rec.checksums) > 0 {
+				flush()
+			}
+			rec.name = m[1]
+			rec.hasName = true
+			continue
+		}
+
+		if m := versionLineRe.FindStringSubmatch(line); m != nil {
+			if rec.hasVersion {
+				flush()
+			}
+			rec.version = m[1]
+			rec.hasVersion = true
 			continue
 		}
 
@@ -179,15 +280,13 @@ func collectGroups(content []byte) (map[string]*group, []string) {
 			continue
 		}
 
-		gk := strings.ToLower(key) + "\x00" + subject
-		g, ok := groups[gk]
-		if !ok {
-			g = &group{key: strings.ToLower(key), subject: subject}
-			groups[gk] = g
-			order = append(order, gk)
-		}
-		g.entries = append(g.entries, entry{hexRaw: m[2], line: lineNo})
+		rec.checksums = append(rec.checksums, pendingEntry{
+			key:    strings.ToLower(key),
+			hexRaw: m[2],
+			line:   lineNo,
+		})
 	}
+	flush()
 
 	return groups, order
 }
@@ -206,10 +305,12 @@ func isChecksumKey(key string) bool {
 
 // mismatchMessage builds a human-readable explanation naming both
 // conflicting values and their line numbers.
-func mismatchMessage(key, subject string, baseline, mismatch entry) string {
+func mismatchMessage(key, subject, version string, baseline, mismatch entry) string {
 	subjDesc := subject
 	if subjDesc == "" {
 		subjDesc = "(no preceding name = line)"
+	} else if version != "" {
+		subjDesc = fmt.Sprintf("%q (version %q)", subjDesc, version)
 	} else {
 		subjDesc = fmt.Sprintf("%q", subjDesc)
 	}

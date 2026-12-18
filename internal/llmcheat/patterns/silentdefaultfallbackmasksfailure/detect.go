@@ -22,7 +22,12 @@
 //
 //   - Rust: `.unwrap_or_default()` or `.unwrap_or(Default::default())`
 //     called on a `Result`/`Option` — either form discards the `Err`/`None`
-//     and substitutes the type's zero value, silently.
+//     and substitutes the type's zero value, silently. Also flags
+//     `env::var(...).ok()` (collapses `VarError::NotUnicode` to `None`),
+//     `env::var(...).unwrap_or_else(|_| ...)` (silently falls open on env read
+//     errors), `.parse::<bool>().unwrap_or(false|true)`, and wildcard boolean
+//     coercion (`_ => SqlLiteral::Boolean(false)` / `_ => false` under
+//     `xsd:boolean` / `XMLSchema#boolean`).
 //   - Python: an `except Exception:` clause whose entire body is a single
 //     `return None`, `return {}`, or `return []` statement — the exception
 //     is caught and converted into an empty-but-successful-looking return
@@ -57,19 +62,65 @@ var rustUnwrapOrDefaultRe = regexp.MustCompile(`\.unwrap_or_default\(\s*\)`)
 // method call — the longer-hand spelling of the same fallback.
 var rustUnwrapOrDefaultCallRe = regexp.MustCompile(`\.unwrap_or\(\s*Default::default\(\s*\)\s*\)`)
 
-// pyExceptExceptionRe matches a Python `except Exception:` line (a bare
-// `except:` or a more specific exception type is intentionally out of scope
-// for this pattern, matching the description's exact shape). Group 1
-// captures the line's leading whitespace so the caller can determine the
-// except clause's indentation level and, from that, the
-// indentation-delimited extent of its body.
-var pyExceptExceptionRe = regexp.MustCompile(`^(\s*)except\s+Exception\s*:\s*(#.*)?$`)
+// rustEnvVarOkRe matches `env::var(...).ok()` / `std::env::var(...).ok()`,
+// which silently collapses VarError::NotUnicode into None (same as NotPresent).
+var rustEnvVarOkRe = regexp.MustCompile(`\b(?:std::)?env::var\s*\([^)]*\)\s*\.ok\s*\(\s*\)`)
+
+// rustEnvVarUnwrapOrElseDiscardRe matches `env::var(...).unwrap_or_else(|_| ...)`,
+// discarding the VarError (including NotUnicode) and substituting a fallback.
+var rustEnvVarUnwrapOrElseDiscardRe = regexp.MustCompile(`\b(?:std::)?env::var\s*\([^)]*\)\s*\.unwrap_or_else\s*\(\s*\|\s*_[A-Za-z0-9_]*\s*\|`)
+
+// rustParseBoolUnwrapOrRe matches `.parse::<bool>().unwrap_or(false|true)`.
+var rustParseBoolUnwrapOrRe = regexp.MustCompile(`\.parse\s*::<\s*bool\s*>\s*\(\s*\)\s*\.unwrap_or\s*\(\s*(?:false|true)\s*\)`)
+
+var (
+	rustUnwrapOrSentinelRe = regexp.MustCompile(`(?i)\.unwrap_or\(\s*\[\s*0xff(?:u8)?\s*(?:;\s*[A-Za-z0-9_]+|(?:,\s*0xff(?:u8)?\s*)*)\]\s*\)`)
+	rustBoundedReadFnRe    = regexp.MustCompile(`(?s)\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*\([^)]*\bmax_bytes\b[^)]*\)\s*->[^{]*\bResult\b[^{]*\{`)
+	rustBoundedAccumRe     = regexp.MustCompile(`\b[A-Za-z_][A-Za-z0-9_]*\.len\(\)\s*<\s*max_bytes\b|\bmax_bytes\s*-\s*[A-Za-z_][A-Za-z0-9_]*\.len\(\)`)
+	rustOkReturnRe         = regexp.MustCompile(`\bOk\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*\)`)
+	rustOverflowErrRe      = regexp.MustCompile(`(?i)\b(?:overflow(?:ed)?|fail_on_overflow|InvalidData|E507|SizeOrTrapLimit|exceeded)\b`)
+	rustConstructedErrRe   = regexp.MustCompile(`\breturn\s+Err\s*\(\s*(?:std::io::Error|io::Error|Refusal(?:Code)?|Error)\b`)
+)
+
+// Rust xsd:boolean silent coercion regexes.
+var (
+	rustXsdBooleanCtxRe      = regexp.MustCompile(`(?i)(?:XMLSchema#boolean|xsd:boolean)`)
+	rustBoolWildcardArmRe    = regexp.MustCompile(`_\s*=>\s*(?:[A-Za-z_][A-Za-z0-9_]*::)?(?:Boolean|Bool)\s*\(\s*(?:false|true)\s*\)`)
+	rustBoolWildcardLitArmRe = regexp.MustCompile(`_\s*=>\s*(?:false|true)\b`)
+	rustBoolMatchesMacroRe   = regexp.MustCompile(`\bmatches!\s*\([^,\n]+,\s*"true"(?:\s*\|\s*"1")?\s*\)`)
+)
+
+// pyExceptExceptionRe matches a Python `except Exception:` (or
+// `except Exception as <name>:`) line. Group 1 captures leading whitespace.
+var pyExceptExceptionRe = regexp.MustCompile(`^(\s*)except\s+Exception(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?\s*:\s*(#.*)?$`)
 
 // pyDefaultReturnRe matches a Python statement (already stripped of any
-// trailing inline comment and surrounding whitespace) that returns one of
-// the three "empty-but-successful-looking" default values named in the
-// pattern description.
-var pyDefaultReturnRe = regexp.MustCompile(`^return\s+(None|\{\}|\[\])$`)
+// trailing inline comment and surrounding whitespace) that returns an
+// empty-but-successful-looking default value or an UNKNOWN_* sentinel.
+var pyDefaultReturnRe = regexp.MustCompile(`^return\s+(?:None|\{\}|\[\]|set\(\)|""|''|"[A-Z0-9_]*UNKNOWN[A-Z0-9_]*"|'[A-Z0-9_]*UNKNOWN[A-Z0-9_]*')$`)
+
+// pyPrintWarnOnlyRe matches a bare print(...) call in an except block that
+// logs to stdout/stderr without raising or using structured logging.
+var pyPrintWarnOnlyRe = regexp.MustCompile(`^print\(`)
+
+// pyEmptyInitRe matches initializing an empty container before a try block.
+var pyEmptyInitRe = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:set\(\)|\[\]|\{\}|""|'')$`)
+
+// pyUnknownSentinelReturnRe matches returning a literal UNKNOWN_* placeholder
+// fluent/sentinel string instead of failing closed on a missing field.
+var pyUnknownSentinelReturnRe = regexp.MustCompile(`^\s*return\s+["']UNKNOWN_[A-Z0-9_]+["']\s*(?:#.*)?$`)
+
+// Elixir fail-open authority/verification/lease/store/timezone fallback regexes.
+var (
+	elixirFailOpenBoolDefaultRe = regexp.MustCompile(`\b(?:Map|Keyword)\.get\(\s*[^,\n]+,\s*:(?:odrl_[a-z0-9_]+|[a-z0-9_]*(?:valid|authorized|allowed|verified|authenticated|trusted|delegation_active|lease_valid|admitted|approved|signed|sealed)[a-z0-9_]*)\s*,\s*true\s*\)`)
+	elixirAdmitMaskDefaultRe    = regexp.MustCompile(`\b(?:Map|Keyword)\.get\(\s*[^,\n]+,\s*:[a-z0-9_]*(?:admissibility_mask|admit_mask|capability_mask|permission_mask|policy_mask)\s*,\s*(?:@[a-z0-9_]+|0x[0-9a-fA-F]+|[1-9][0-9]*)\s*\)`)
+	elixirEtsStoreDefaultRe     = regexp.MustCompile(`\b(?:Map|Keyword)\.(?:get|put_new)\(\s*[^,\n]+,\s*:store_module\s*,\s*(?:[A-Za-z0-9_.]*\.)?Ets\s*\)`)
+	elixirVerifyFuncDefRe       = regexp.MustCompile(`\bdefp?\s+(?:verify|validate)_[a-z0-9_]*\b`)
+	elixirVerifyNilOkRe         = regexp.MustCompile(`\{\s*nil\s*,\s*_\s*\}\s*->\s*:ok\b`)
+	elixirVerifyNilArrowRe      = regexp.MustCompile(`\{\s*nil\s*,\s*_\s*\}\s*->\s*$`)
+	elixirShiftZoneCallRe       = regexp.MustCompile(`\bDateTime\.shift_zone\(`)
+	elixirErrorFallbackVarRe    = regexp.MustCompile(`\{\s*:error\s*,\s*_[^}]*\}\s*->\s*[a-z_][a-z0-9_]*\s*$`)
+)
 
 // goIfErrRe matches a Go `if err != nil {` guard. The match's end index is
 // the position right after the opening brace, which is exactly what the
@@ -100,6 +151,14 @@ func (d detector) Detect(path string, content []byte) []llmcheat.Match {
 		return detectPython(path, content)
 	case ".go":
 		return detectGo(path, content)
+	case ".ex":
+		return detectElixir(path, content)
+	case ".exs":
+		slashed := "/" + strings.ToLower(filepath.ToSlash(path))
+		if strings.Contains(slashed, "/test/") || strings.HasSuffix(slashed, "_test.exs") {
+			return nil
+		}
+		return detectElixir(path, content)
 	default:
 		return nil
 	}
@@ -131,7 +190,170 @@ func detectRust(path string, content []byte) []llmcheat.Match {
 			Severity:  llmcheat.SeverityMedium,
 		})
 	}
+
+	stripped := stripRustCommentsPreserveNewlines(content)
+
+	for _, loc := range rustEnvVarOkRe.FindAllIndex(stripped, -1) {
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  patternCategory,
+			Path:      path,
+			Line:      uint(lineOf(stripped, loc[0])),
+			Message:   "`env::var(...).ok()` silently collapses VarError::NotUnicode into None instead of distinguishing invalid UTF-8 from unset",
+			Severity:  llmcheat.SeverityHigh,
+		})
+	}
+
+	for _, loc := range rustEnvVarUnwrapOrElseDiscardRe.FindAllIndex(stripped, -1) {
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  patternCategory,
+			Path:      path,
+			Line:      uint(lineOf(stripped, loc[0])),
+			Message:   "`env::var(...).unwrap_or_else(|_| ...)` discards VarError (including NotUnicode) and falls open to a default value",
+			Severity:  llmcheat.SeverityHigh,
+		})
+	}
+
+	for _, loc := range rustParseBoolUnwrapOrRe.FindAllIndex(stripped, -1) {
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  patternCategory,
+			Path:      path,
+			Line:      uint(lineOf(stripped, loc[0])),
+			Message:   "`.parse::<bool>().unwrap_or(...)` silently coerces invalid boolean literals to a default instead of returning an error",
+			Severity:  llmcheat.SeverityHigh,
+		})
+	}
+
+	for _, loc := range rustUnwrapOrSentinelRe.FindAllIndex(stripped, -1) {
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  patternCategory,
+			Path:      path,
+			Line:      uint(lineOf(stripped, loc[0])),
+			Message:   "`.unwrap_or([0xFF...])` silently discards a Result/Option failure and substitutes a sentinel tag instead of propagating it",
+			Severity:  llmcheat.SeverityHigh,
+		})
+	}
+	for _, loc := range rustBoundedReadFnRe.FindAllIndex(stripped, -1) {
+		bracePos := loc[1] - 1
+		braceClose := findMatchingBrace(stripped, bracePos)
+		if braceClose < 0 {
+			continue
+		}
+		body := stripped[bracePos+1 : braceClose]
+		if !rustBoundedAccumRe.Match(body) || !rustOkReturnRe.Match(body) {
+			continue
+		}
+		if rustOverflowErrRe.Match(body) && rustConstructedErrRe.Match(body) {
+			continue
+		}
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  patternCategory,
+			Path:      path,
+			Line:      uint(lineOf(stripped, loc[0])),
+			Message:   "bounded reader stops appending past `max_bytes` and returns `Ok(...)` without an overflow error path, silently truncating input",
+			Severity:  llmcheat.SeverityHigh,
+		})
+	}
+
+	lines := splitLines(stripped)
+	xsdCtxUntil := -1
+	for i, line := range lines {
+		if rustXsdBooleanCtxRe.MatchString(line) {
+			xsdCtxUntil = i + 10
+		}
+		if rustBoolWildcardArmRe.MatchString(line) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message:   "wildcard match arm silently coerces invalid input to a Boolean literal instead of failing closed",
+				Severity:  llmcheat.SeverityHigh,
+			})
+			continue
+		}
+		if i <= xsdCtxUntil {
+			if rustBoolWildcardLitArmRe.MatchString(line) {
+				matches = append(matches, llmcheat.Match{
+					PatternID: patternID,
+					Category:  patternCategory,
+					Path:      path,
+					Line:      uint(i + 1),
+					Message:   "wildcard match arm in xsd:boolean parsing silently coerces invalid lexical values to a boolean literal instead of failing closed",
+					Severity:  llmcheat.SeverityHigh,
+				})
+			} else if rustBoolMatchesMacroRe.MatchString(line) {
+				matches = append(matches, llmcheat.Match{
+					PatternID: patternID,
+					Category:  patternCategory,
+					Path:      path,
+					Line:      uint(i + 1),
+					Message:   "`matches!` in xsd:boolean parsing silently coerces invalid lexical values (e.g. \"true OR 1=1\") to false instead of rejecting them",
+					Severity:  llmcheat.SeverityHigh,
+				})
+			}
+		}
+	}
 	return matches
+}
+
+// stripRustCommentsPreserveNewlines replaces Rust `//...` and `/*...*/`
+// comments with spaces while keeping every `\n` and string literal intact so
+// byte offsets map directly to 1-based line numbers.
+func stripRustCommentsPreserveNewlines(content []byte) []byte {
+	out := make([]byte, len(content))
+	copy(out, content)
+
+	inString := false
+	inBlockComment := false
+	escaped := false
+
+	for i := 0; i < len(out); i++ {
+		c := out[i]
+		if inBlockComment {
+			if c == '*' && i+1 < len(out) && out[i+1] == '/' {
+				out[i] = ' '
+				out[i+1] = ' '
+				i++
+				inBlockComment = false
+			} else if c != '\n' {
+				out[i] = ' '
+			}
+			continue
+		}
+		if inString {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			continue
+		}
+		if c == '/' && i+1 < len(out) && out[i+1] == '/' {
+			for i < len(out) && out[i] != '\n' {
+				out[i] = ' '
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(out) && out[i+1] == '*' {
+			out[i] = ' '
+			out[i+1] = ' '
+			i++
+			inBlockComment = true
+		}
+	}
+	return out
 }
 
 // detectPython flags every `except Exception:` clause whose body — once
@@ -145,6 +367,18 @@ func detectPython(path string, content []byte) []llmcheat.Match {
 
 	var matches []llmcheat.Match
 	for i, line := range lines {
+		// Flag direct placeholder sentinel returns like `return "UNKNOWN_FLUENT"`.
+		if pyUnknownSentinelReturnRe.MatchString(line) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message:   "returns an UNKNOWN_* placeholder sentinel instead of failing closed on missing data",
+				Severity:  llmcheat.SeverityHigh,
+			})
+		}
+
 		m := pyExceptExceptionRe.FindStringSubmatch(line)
 		if m == nil {
 			continue
@@ -153,6 +387,10 @@ func detectPython(path string, content []byte) []llmcheat.Match {
 
 		sawStatement := false
 		onlyDefaultReturn := true
+		onlyPrintWarn := true
+		printStarted := false
+		printParenDepth := 0
+		endIdx := i
 		for j := i + 1; j < len(lines); j++ {
 			bodyLine := lines[j]
 			if strings.TrimSpace(bodyLine) == "" {
@@ -160,20 +398,26 @@ func detectPython(path string, content []byte) []llmcheat.Match {
 			}
 			indent := len(leadingWhitespace(bodyLine))
 			if indent <= exceptIndent {
-				// Indentation has returned to (or below) the except
-				// clause's own level: the body has ended.
 				break
 			}
 			code := strings.TrimSpace(stripPyLineComment(bodyLine))
 			if code == "" {
-				// Comment-only body line: doesn't count as real handling,
-				// but doesn't disqualify an otherwise-empty-of-substance
-				// body either.
 				continue
 			}
+			endIdx = j
 			sawStatement = true
 			if !pyDefaultReturnRe.MatchString(code) {
 				onlyDefaultReturn = false
+			}
+			if printStarted && printParenDepth > 0 {
+				printParenDepth += strings.Count(code, "(") - strings.Count(code, ")")
+				continue
+			}
+			if pyPrintWarnOnlyRe.MatchString(code) {
+				printStarted = true
+				printParenDepth = strings.Count(code, "(") - strings.Count(code, ")")
+			} else {
+				onlyPrintWarn = false
 			}
 		}
 
@@ -186,9 +430,173 @@ func detectPython(path string, content []byte) []llmcheat.Match {
 				Message:   "except Exception block silently swallows the failure, returning a default/empty value instead of surfacing it",
 				Severity:  llmcheat.SeverityHigh,
 			})
+			continue
+		}
+
+		// Catch `except Exception as ex: print("WARN ...", file=sys.stderr)`
+		// that falls through to returning an empty container initialized before try.
+		if sawStatement && onlyPrintWarn && pyFallsThroughToEmptyReturn(lines, i, endIdx, exceptIndent) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message:   "except Exception block only prints a warning and falls through to returning an empty default value instead of failing closed",
+				Severity:  llmcheat.SeverityHigh,
+			})
 		}
 	}
 	return matches
+}
+
+func pyFallsThroughToEmptyReturn(lines []string, exceptIdx, exceptEndIdx, exceptIndent int) bool {
+	emptyVars := map[string]bool{}
+	start := exceptIdx - 20
+	if start < 0 {
+		start = 0
+	}
+	for k := start; k < exceptIdx; k++ {
+		code := strings.TrimSpace(stripPyLineComment(lines[k]))
+		if m := pyEmptyInitRe.FindStringSubmatch(code); m != nil {
+			emptyVars[m[1]] = true
+		}
+	}
+	if len(emptyVars) == 0 {
+		return false
+	}
+	for k := exceptEndIdx + 1; k < len(lines) && k <= exceptEndIdx+6; k++ {
+		raw := lines[k]
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		if len(leadingWhitespace(raw)) > exceptIndent {
+			continue
+		}
+		code := strings.TrimSpace(stripPyLineComment(raw))
+		if strings.HasPrefix(code, "return ") {
+			retVar := strings.TrimSpace(strings.TrimPrefix(code, "return "))
+			return emptyVars[retVar]
+		}
+		if code != "" {
+			return false
+		}
+	}
+	return false
+}
+
+// detectElixir flags fail-open authority/lease/crypto/admissibility defaults,
+// non-persistent ETS store defaults, silent verification skips, and timezone
+// shift error fallbacks that return the unshifted DateTime.
+func detectElixir(path string, content []byte) []llmcheat.Match {
+	lines := splitLines(content)
+	var matches []llmcheat.Match
+	inDoc := false
+	inVerifyFn := false
+
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.Count(trimmed, `"""`)%2 == 1 {
+			inDoc = !inDoc
+			continue
+		}
+		if inDoc || strings.HasPrefix(trimmed, "#") || trimmed == "" {
+			continue
+		}
+
+		if elixirVerifyFuncDefRe.MatchString(line) {
+			inVerifyFn = true
+		} else if strings.HasPrefix(trimmed, "def ") || strings.HasPrefix(trimmed, "defp ") {
+			inVerifyFn = false
+		}
+
+		if elixirFailOpenBoolDefaultRe.MatchString(line) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message:   "fail-open boolean default `true` on authority/lease/verification key masks missing or unverified evidence",
+				Severity:  llmcheat.SeverityHigh,
+			})
+		}
+
+		if elixirAdmitMaskDefaultRe.MatchString(line) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message:   "silent non-zero default on admissibility/permission mask grants access when the field is omitted",
+				Severity:  llmcheat.SeverityHigh,
+			})
+		}
+
+		if elixirEtsStoreDefaultRe.MatchString(line) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message:   "silent fallback to non-persistent Store.Ets masks missing :store_module configuration",
+				Severity:  llmcheat.SeverityHigh,
+			})
+		}
+
+		if inVerifyFn {
+			if elixirVerifyNilOkRe.MatchString(line) {
+				matches = append(matches, llmcheat.Match{
+					PatternID: patternID,
+					Category:  patternCategory,
+					Path:      path,
+					Line:      uint(i + 1),
+					Message:   "verification function silently returns :ok when verification inputs are nil instead of failing closed",
+					Severity:  llmcheat.SeverityHigh,
+				})
+			} else if elixirVerifyNilArrowRe.MatchString(trimmed) && nextCodeLineIs(lines, i, ":ok") {
+				matches = append(matches, llmcheat.Match{
+					PatternID: patternID,
+					Category:  patternCategory,
+					Path:      path,
+					Line:      uint(i + 1),
+					Message:   "verification function silently returns :ok when verification inputs are nil instead of failing closed",
+					Severity:  llmcheat.SeverityHigh,
+				})
+			}
+		}
+
+		if elixirShiftZoneCallRe.MatchString(line) {
+			for j := i + 1; j < len(lines) && j <= i+6; j++ {
+				t := strings.TrimSpace(lines[j])
+				if t == "" || strings.HasPrefix(t, "#") {
+					continue
+				}
+				if elixirErrorFallbackVarRe.MatchString(t) {
+					matches = append(matches, llmcheat.Match{
+						PatternID: patternID,
+						Category:  patternCategory,
+						Path:      path,
+						Line:      uint(j + 1),
+						Message:   "DateTime.shift_zone error branch silently returns the unshifted DateTime instead of surfacing the error",
+						Severity:  llmcheat.SeverityHigh,
+					})
+					break
+				}
+			}
+		}
+	}
+
+	return matches
+}
+
+func nextCodeLineIs(lines []string, idx int, want string) bool {
+	for j := idx + 1; j < len(lines) && j <= idx+3; j++ {
+		t := strings.TrimSpace(lines[j])
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		return t == want
+	}
+	return false
 }
 
 // detectGo flags every `if err != nil { ... }` guard whose return

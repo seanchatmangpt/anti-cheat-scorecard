@@ -207,3 +207,44 @@ func TestDetect_ReceiptsDirectoryNonJSONFile_ProducesNoMatch(t *testing.T) {
 		t.Fatalf("Detect() returned %d matches, want 0 for a non-.json file under receipts/; matches: %+v", len(matches), matches)
 	}
 }
+
+func TestDetect_TOMLReceiptsUnderReceiptsDir(t *testing.T) {
+	d := detector{}
+
+	dirtyTOML := []byte(`[receipt]
+wave = "v26.12.18-B"
+standing = "ALIVE_PHASE0"
+
+[verification_gates]
+conform_cmd = "./bin/conform --json"
+conform_exit = 0
+`)
+	matches := d.Detect("receipts/wave_v26_12_18_B_seal.toml", dirtyTOML)
+	if len(matches) != 1 {
+		t.Fatalf("dirty TOML receipt returned %d matches, want 1: %+v", len(matches), matches)
+	}
+	assertReceiptMatch(t, matches[0], "receipts/wave_v26_12_18_B_seal.toml")
+	if matches[0].Severity != llmcheat.SeverityMedium {
+		t.Errorf("Severity = %q, want %q", matches[0].Severity, llmcheat.SeverityMedium)
+	}
+
+	emptyTOML := []byte("# comment only\n\n")
+	emptyMatches := d.Detect("receipts/empty.toml", emptyTOML)
+	if len(emptyMatches) != 1 || emptyMatches[0].Severity != llmcheat.SeverityHigh {
+		t.Fatalf("empty TOML receipt returned %+v, want 1 high-severity match", emptyMatches)
+	}
+
+	cleanTOML := []byte(`[receipt]
+schema = "receipt-v1"
+verifier = "./bin/verify-receipt"
+standing = "PARTIAL_ALIVE"
+`)
+	if got := d.Detect("receipts/clean.toml", cleanTOML); len(got) != 0 {
+		t.Fatalf("clean TOML receipt returned %d matches, want 0: %+v", len(got), got)
+	}
+
+	// Non-receipts TOML is out of scope.
+	if got := d.Detect("config/settings.toml", dirtyTOML); len(got) != 0 {
+		t.Fatalf("non-receipts TOML returned %d matches, want 0: %+v", len(got), got)
+	}
+}

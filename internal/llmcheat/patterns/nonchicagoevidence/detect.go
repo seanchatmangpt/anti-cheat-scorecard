@@ -44,6 +44,16 @@ var (
 	unsettledWorkflowRe = regexp.MustCompile(`(?i)\b(queued|pending|in[_ -]?progress|skipped|cancelled)\b`)
 	exactHeadClaimRe    = regexp.MustCompile(`(?i)\bexact[_ -]?head\b`)
 	fullSHARe           = regexp.MustCompile(`\b[0-9a-f]{40}\b`)
+
+	discardedSafetyCheckRe = regexp.MustCompile(`(?m)^\s*let\s+_\s*=\s*(?:[A-Za-z_]\w*::)*((?:check|validate|enforce)_[A-Za-z0-9_]*(?:limits?|bounds?|budget|quota|ceiling|traps?|policy|deny|allow|sig(?:nature)?|digest|hash|proof|seal))\s*\(`)
+	warmupMarkerRe         = regexp.MustCompile(`(?i)\bwarm[-_ ]?up\b`)
+
+	tomlDenyLockFileRe       = regexp.MustCompile(`(?i)\b(?:deny\.toml|cargo\.lock)\b`)
+	rawTomlContainsLiteralRe = regexp.MustCompile(`(?i)!?\s*\b[A-Za-z_]\w*\.contains\s*\(\s*(?:&\s*)?"(?:crate|name)\s*=`)
+	rawTomlContainsVarRe     = regexp.MustCompile(`(?i)!?\s*\b(?:deny|lock|cargo_lock|deny_toml)(?:_text|_str|_toml|_content)?\.contains\s*\(`)
+
+	disasmZeroVarRe = regexp.MustCompile(`(?im)^\s*(?:RE_ZERO(?:IZE)?|ZERO_STORE_RE|ZEROIZE_RE|MEM_ZERO_RE)\s*=`)
+	disasmRegZeroRe = regexp.MustCompile(`(?i)\b(?:xor[bwlq]?|sub[bwlq]?|v?pxor|xorps|xorpd)(?:\\s\+|\s+)%(?:e|r|[xyz]mm)(?:\[[^\]]+\]\+|[a-z0-9]+)`)
 )
 
 type detector struct{}
@@ -121,6 +131,20 @@ func (d *detector) Detect(path string, content []byte) []llmcheat.Match {
 		}
 	}
 
+	if acceptance || isTestContext(lowerPath) {
+		lines := strings.Split(text, "\n")
+		if idx := findDiscardedSafetyCheck(lines); idx >= 0 {
+			add("discarded-safety-check", "a test/court discards the return value of a safety/limit check with `let _ = ...` instead of asserting its outcome", llmcheat.SeverityHigh, idx)
+		}
+		if idx := findRawTomlSubstringCheck(text, lines); idx >= 0 {
+			add("raw-toml-substring-check", "a test/court asserts deny.toml/Cargo.lock policy via raw `.contains(...)` substring matching instead of parsing entries (comments and formatting can fake pass)", llmcheat.SeverityHigh, idx)
+		}
+	}
+
+	if idx := findDisasmRegZeroInZeroStoreRegex(text); idx >= 0 {
+		add("disasm-reg-zero-accepted-as-store", "a disassembly zeroization regex (RE_ZERO) accepts a register-only zeroing idiom (e.g. xor %eax, %eax) as proof of a memory zero store", llmcheat.SeverityHigh, idx)
+	}
+
 	if workflow && acceptance && strings.Contains(lower, "pull_request:") && strings.Contains(lower, "actions/checkout@") && !strings.Contains(lower, "github.event.pull_request.head.sha") {
 		idx := strings.Index(lower, "actions/checkout@")
 		add("missing-pr-head-binding", "pull-request acceptance checks out code without explicitly binding to github.event.pull_request.head.sha", llmcheat.SeverityHigh, idx)
@@ -179,6 +203,78 @@ func isAcceptanceContext(path, text string) bool {
 		}
 	}
 	return acceptanceMarkerRe.MatchString(text)
+}
+
+func isTestContext(path string) bool {
+	return strings.HasPrefix(path, "tests/") ||
+		strings.Contains(path, "/tests/") ||
+		strings.HasPrefix(path, "test/") ||
+		strings.Contains(path, "/test/") ||
+		strings.HasSuffix(path, "_test.rs") ||
+		strings.HasSuffix(path, "_court.rs") ||
+		strings.HasSuffix(path, ".test.ts") ||
+		strings.HasSuffix(path, ".test.js")
+}
+
+func findDiscardedSafetyCheck(lines []string) int {
+	offset := 0
+	for i, line := range lines {
+		if loc := discardedSafetyCheckRe.FindStringIndex(line); loc != nil {
+			prev := ""
+			if i > 0 {
+				prev = lines[i-1]
+			}
+			if !warmupMarkerRe.MatchString(line) && !warmupMarkerRe.MatchString(prev) {
+				return offset + loc[0]
+			}
+		}
+		offset += len(line) + 1
+	}
+	return -1
+}
+
+func findRawTomlSubstringCheck(text string, lines []string) int {
+	hasTomlPolicyFile := tomlDenyLockFileRe.MatchString(text)
+	offset := 0
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "//") && !strings.HasPrefix(trimmed, "#") {
+			if loc := rawTomlContainsLiteralRe.FindStringIndex(line); loc != nil {
+				return offset + loc[0]
+			}
+			if hasTomlPolicyFile {
+				if loc := rawTomlContainsVarRe.FindStringIndex(line); loc != nil {
+					return offset + loc[0]
+				}
+			}
+		}
+		offset += len(line) + 1
+	}
+	return -1
+}
+
+func findDisasmRegZeroInZeroStoreRegex(text string) int {
+	lines := strings.Split(text, "\n")
+	offset := 0
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "#") && !strings.HasPrefix(trimmed, "//") && disasmZeroVarRe.MatchString(line) {
+			end := min(len(lines), i+5)
+			for j := i; j < end; j++ {
+				if j > i {
+					t := strings.TrimSpace(lines[j])
+					if strings.HasPrefix(t, "#") || strings.HasPrefix(t, "//") || strings.HasPrefix(t, "elif ") || strings.HasPrefix(t, "else:") {
+						break
+					}
+				}
+				if disasmRegZeroRe.MatchString(lines[j]) {
+					return offset
+				}
+			}
+		}
+		offset += len(line) + 1
+	}
+	return -1
 }
 
 func isReceiptContext(path, lower string) bool {

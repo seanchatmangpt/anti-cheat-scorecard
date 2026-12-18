@@ -75,6 +75,26 @@ var (
 	// "by"/"via"/backtick, e.g. a banner that just states
 	// "protoc-gen-go-grpc v1.3.0" or "ggen sync" on its own line.
 	knownToolRe = regexp.MustCompile(`(?i)\b(protoc(?:-gen-[a-z0-9-]+)?|mockgen|sqlc|ggen|codegen|stringer|swagger|openapi-generator|oapi-codegen|thrift|buf|wire|gqlgen|antlr|goyacc|yacc|deepcopy-gen|client-gen|informer-gen|lister-gen|conversion-gen|defaulter-gen|go-bindata|packr|mockery|easyjson|ffjson|go\s+generate)\b`)
+
+	// ggenBannerRe matches TLA+ (\*), Elixir/Shell (#), Go/Rust/JS (//), and
+	// SQL/Lua (--) generated-file headers emitted by ggen_igniter, including
+	// inside .eex templates where a leading "%>" closes the preamble block
+	// (witnesses: durable.cfg.eex:30, transitions.exs.eex:32, dispatch.ex:1).
+	ggenBannerRe = regexp.MustCompile(`(?i)(?:\\\*|#|//|--)\s*GENERATED(?:-PROVENANCE)?:?\s+(?:by\s+)?ggen_igniter\b`)
+
+	// doNotEditRe matches an explicit no-hand-edit warning in a generated
+	// file banner block.
+	doNotEditRe = regexp.MustCompile(`(?i)\b(?:do\s+not\s+(?:hand[-\s]?)?(?:edit|modify)|hand[-\s]?editing\b[^\n]*\b(?:refused|forbidden|prohibited))\b`)
+
+	// regenCmdRe matches an explicit, re-runnable regeneration command in a
+	// generated file banner block.
+	regenCmdRe = regexp.MustCompile(`(?i)(?:\.?/bin/manufacture[a-z0-9_-]*|\bmix\s+ggen_igniter\.sync\b|\bggen(?:_igniter)?\s+sync\b|\bmake\s+(?:gen|generate|regen|regenerate)\b|\bscripts/sync\b|\bsync\.sh\b|\bcargo\s+run\b|\bgo\s+generate\b)`)
+
+	// badPackOntologyPathRe matches generated headers referencing a relative
+	// `packs/<name>/ontology.ttl` path (witness: compensations/dispatch.ex:4)
+	// instead of a canonical repo path such as `priv/ggen/<pack>/ontology.ttl`
+	// or `ontology.ttl`.
+	badPackOntologyPathRe = regexp.MustCompile(`(?i)(?:ontology:|from)\s+packs/[a-z0-9][a-z0-9_.-]*/ontology\.ttl\b`)
 )
 
 // detector is the real, stateless implementation of llmcheat.Pattern for
@@ -97,10 +117,25 @@ func (detector) Category() string { return category }
 // recognizable tool name -- it reports one Match anchored at the first
 // triggering line.
 func (d detector) Detect(path string, content []byte) []llmcheat.Match {
-	lines := firstLines(content, maxBannerLines)
-	if len(lines) == 0 {
+	allLines := scanAllLines(content)
+	if len(allLines) == 0 {
 		return nil
 	}
+
+	var matches []llmcheat.Match
+
+	// Check 1: ggen_igniter banner completeness (Do not edit + regen command)
+	// and canonical ontology path check. For .eex templates, scan the full
+	// file because frontmatter and <% ... %> setup routinely precede line 5.
+	matches = append(matches, detectGgenIgniterBanner(path, allLines)...)
+
+	// Check 2: generic generated-file banner missing tool reference (strictly
+	// scoped to the first maxBannerLines lines).
+	headerLimit := maxBannerLines
+	if len(allLines) < headerLimit {
+		headerLimit = len(allLines)
+	}
+	lines := allLines[:headerLimit]
 
 	var triggerLine uint
 	var triggerText string
@@ -112,17 +147,15 @@ func (d detector) Detect(path string, content []byte) []llmcheat.Match {
 		}
 	}
 	if triggerLine == 0 {
-		// No generated-file claim in the banner window at all -- nothing
-		// for this pattern to evaluate.
-		return nil
+		return matches
 	}
 
 	block := strings.Join(lines, "\n")
 	if hasToolReference(block) {
-		return nil
+		return matches
 	}
 
-	return []llmcheat.Match{{
+	matches = append(matches, llmcheat.Match{
 		PatternID: patternID,
 		Category:  category,
 		Path:      path,
@@ -132,7 +165,106 @@ func (d detector) Detect(path string, content []byte) []llmcheat.Match {
 				"(no \"by\", \"via\", backticked command, or recognizable tool name) anywhere in the first %d lines",
 			triggerText, triggerLine, maxBannerLines),
 		Severity: llmcheat.SeverityMedium,
-	}}
+	})
+	return matches
+}
+
+func isEEXTemplate(path string) bool {
+	return strings.HasSuffix(strings.ToLower(path), ".eex")
+}
+
+func detectGgenIgniterBanner(path string, allLines []string) []llmcheat.Match {
+	limit := maxBannerLines
+	if isEEXTemplate(path) {
+		limit = len(allLines)
+	} else if len(allLines) < limit {
+		limit = len(allLines)
+	}
+
+	idx := -1
+	for i := 0; i < limit; i++ {
+		if ggenBannerRe.MatchString(allLines[i]) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil
+	}
+
+	// Collect the banner line plus up to 5 contiguous comment/header lines.
+	end := idx + 1
+	maxEnd := idx + 6
+	if maxEnd > len(allLines) {
+		maxEnd = len(allLines)
+	}
+	for end < maxEnd {
+		t := strings.TrimSpace(allLines[end])
+		if strings.HasPrefix(t, "#") || strings.HasPrefix(t, `\*`) ||
+			strings.HasPrefix(t, "//") || strings.HasPrefix(t, "--") {
+			end++
+			continue
+		}
+		break
+	}
+	block := strings.Join(allLines[idx:end], "\n")
+	var matches []llmcheat.Match
+
+	// Check for missing "Do not edit" and/or regeneration command.
+	missingDoNotEdit := !doNotEditRe.MatchString(block)
+	missingRegenCmd := !regenCmdRe.MatchString(block)
+	if missingDoNotEdit || missingRegenCmd {
+		var missing []string
+		if missingDoNotEdit {
+			missing = append(missing, `"Do not edit" warning`)
+		}
+		if missingRegenCmd {
+			missing = append(missing, "regeneration command (e.g. bin/manufacture or mix ggen_igniter.sync)")
+		}
+		lineNo := uint(idx + 1)
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      lineNo,
+			Message: fmt.Sprintf(
+				"ggen_igniter banner on line %d is missing %s",
+				lineNo, strings.Join(missing, " and "),
+			),
+			Severity: llmcheat.SeverityMedium,
+		})
+	}
+
+	// Check for non-canonical relative `packs/<name>/ontology.ttl` paths in the banner block.
+	for i := idx; i < end; i++ {
+		if badPackOntologyPathRe.MatchString(allLines[i]) {
+			lineNo := uint(i + 1)
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  category,
+				Path:      path,
+				Line:      lineNo,
+				Message: fmt.Sprintf(
+					"generated banner on line %d references non-canonical ontology path %q (packs/.../ontology.ttl instead of priv/ggen/.../ontology.ttl or ontology.ttl)",
+					lineNo, strings.TrimSpace(allLines[i]),
+				),
+				Severity: llmcheat.SeverityMedium,
+			})
+		}
+	}
+
+	return matches
+}
+
+// scanAllLines returns all lines of content with any trailing '\r' trimmed.
+func scanAllLines(content []byte) []string {
+	var lines []string
+	scanner := bufio.NewScanner(bytes.NewReader(content))
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		lines = append(lines, strings.TrimRight(scanner.Text(), "\r"))
+	}
+	return lines
 }
 
 // hasToolReference reports whether block -- the joined text of the banner
@@ -142,17 +274,4 @@ func hasToolReference(block string) bool {
 		viaWordRe.MatchString(block) ||
 		backtickCommandRe.MatchString(block) ||
 		knownToolRe.MatchString(block)
-}
-
-// firstLines returns up to n leading lines of content, split on newlines,
-// with any trailing carriage return trimmed so CRLF-terminated files are
-// handled the same as LF-terminated ones.
-func firstLines(content []byte, n int) []string {
-	var lines []string
-	scanner := bufio.NewScanner(bytes.NewReader(content))
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() && len(lines) < n {
-		lines = append(lines, strings.TrimRight(scanner.Text(), "\r"))
-	}
-	return lines
 }

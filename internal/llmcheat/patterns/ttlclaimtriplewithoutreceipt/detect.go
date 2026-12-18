@@ -85,6 +85,13 @@ var quotedObjectRe = regexp.MustCompile(`(` + termPattern + `)\s+(?:"([^"]*)"|'(
 // (unquoted) xsd:boolean literal shorthand, e.g. `ex:verified true .`.
 var boolObjectRe = regexp.MustCompile(`(?i)(` + termPattern + `)\s+\b(true|false)\b`)
 
+// hardcodedStandingOutcomeRe matches Elixir standing-chain generator calls
+// (entry/make) that hardcode a strong outcome literal instead of threading a
+// per-pair observed standing variable, e.g.:
+//
+//	entry(p.hash, "o:" <> eid, @outcome, "ALIVE", subject, task, false, p.hash)
+var hardcodedStandingOutcomeRe = regexp.MustCompile(`(?i)\b(?:entry|make)\s*\([^#\n]*(?:@outcome|:outcome|"outcome")\s*,\s*"(ALIVE|VERIFIED|DONE|COMPLETE)"`)
+
 // detector is the unexported implementation of llmcheat.Pattern for this
 // pattern. It holds no state: Detect is a pure function of its arguments.
 type detector struct{}
@@ -97,14 +104,20 @@ func init() {
 	llmcheat.Register(detector{})
 }
 
-// Detect scans path's content only when path is a .ttl file. It first
-// applies the file-wide evidence gate (if "receipt" or "evidence" appears
-// anywhere in the file, case-insensitive, the whole file is exempt and
-// Detect returns no matches at all), then scans line by line for a
-// standing-shaped predicate paired with a strong-claim object literal.
+// Detect scans:
+//   - .ex files for hardcoded strong standing outcomes (e.g. "ALIVE") inside
+//     standing-chain entry/make constructors (checked BEFORE the .ttl-only
+//     file-wide "receipt"/"evidence" exemption, because receipt-ledger
+//     generators always mention "receipt");
+//   - .ttl files for standing-shaped predicates paired with strong-claim
+//     object literals when the file contains zero mention of "receipt" or
+//     "evidence".
 func (detector) Detect(path string, content []byte) []llmcheat.Match {
 	if len(content) == 0 {
 		return nil
+	}
+	if strings.EqualFold(filepath.Ext(path), ".ex") {
+		return detectElixirStandingGenerator(path, content)
 	}
 	if !isTTLPath(path) {
 		return nil
@@ -196,6 +209,59 @@ func severityFor(object string) llmcheat.Severity {
 		return llmcheat.SeverityHigh
 	}
 	return llmcheat.SeverityMedium
+}
+
+// detectElixirStandingGenerator flags Elixir standing-chain generator calls
+// that hardcode an outcome literal (such as "ALIVE") instead of passing a
+// per-pair observed standing variable.
+func detectElixirStandingGenerator(path string, content []byte) []llmcheat.Match {
+	var matches []llmcheat.Match
+	for i, line := range splitLines(content) {
+		code := stripElixirLineComment(line)
+		m := hardcodedStandingOutcomeRe.FindStringSubmatch(code)
+		if m == nil {
+			continue
+		}
+		claimed := m[1]
+		lineNo := uint(i + 1)
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      lineNo,
+			Message: fmt.Sprintf(
+				"standing-chain outcome on line %d hardcodes %q literal instead of passing an observed per-pair standing variable",
+				lineNo, claimed,
+			),
+			Severity: severityFor(claimed),
+		})
+	}
+	return matches
+}
+
+// stripElixirLineComment removes a trailing '#' comment outside double-quoted
+// string literals.
+func stripElixirLineComment(line string) string {
+	inString := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inString {
+			if c == '\\' && i+1 < len(line) {
+				i++
+				continue
+			}
+			if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+		} else if c == '#' {
+			return line[:i]
+		}
+	}
+	return line
 }
 
 // isTTLPath reports whether path names a Turtle file by extension.

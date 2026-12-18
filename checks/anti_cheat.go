@@ -52,6 +52,11 @@ func init() {
 
 // AntiCheat runs the Anti-Cheat check.
 func AntiCheat(c *checker.CheckRequest) checker.CheckResult {
+	if c == nil || c.RepoClient == nil {
+		e := sce.WithMessage(sce.ErrScorecardInternal, "check request and repo client must not be nil")
+		return checker.CreateRuntimeErrorResult(CheckAntiCheat, e)
+	}
+
 	rawData, err := raw.AntiCheat(c)
 	if err != nil {
 		e := sce.WithMessage(sce.ErrScorecardInternal, err.Error())
@@ -70,6 +75,8 @@ func AntiCheat(c *checker.CheckRequest) checker.CheckResult {
 	}
 
 	ret := evaluation.AntiCheat(CheckAntiCheat, findings, c.Dlogger)
-	ret.Findings = findings
+	if ret.Error == nil {
+		ret.Findings = findings
+	}
 	return ret
 }

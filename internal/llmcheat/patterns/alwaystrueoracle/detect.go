@@ -39,6 +39,7 @@ package alwaystrueoracle
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -73,7 +74,12 @@ var (
 	rustFnRe   = regexp.MustCompile(`^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)\s*[(<]`)
 	jsFuncRe   = regexp.MustCompile(`^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s+([A-Za-z_]\w*)\s*\(`)
 	jsArrowRe  = regexp.MustCompile(`^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*(?:async\s*)?\([^)]*\)\s*(?::[^=]+)?=>\s*\{`)
-	verifierRe = regexp.MustCompile(`^(verify|validate|check|isvalid)`)
+	verifierRe = regexp.MustCompile(`^(verify|validate|check|isvalid|isauthorized)`)
+
+	enclosingRustImplStructRe = regexp.MustCompile(`\bimpl(?:<[^>]*>)?\s+[\w:]+(?:<[^>]*>)?\s+for\s+([A-Za-z_]\w*)`)
+	negControlStructNameRe    = regexp.MustCompile(`(?i)(?:Bypass|NegativeControl|NegControl|Poison|FaultInject)`)
+	negControlWitnessRe       = regexp.MustCompile(`(?i)(?:unwrap_err\s*\(|\.is_err\s*\(|#\[should_panic|\bERR_[A-Z0-9_]+|\bREFUSED_|negative[ _-]control|bypass[ _-]harness|defense-in-depth)`)
+	rustStructOrImplLineRe    = regexp.MustCompile(`\b(?:struct|impl)\b`)
 	// controlFlowRe matches any conditional/branching keyword. "elif" is
 	// included alongside the spec's literal if/match/switch because it is
 	// Python's spelling of an else-if chain — the same construct as "if"
@@ -86,6 +92,55 @@ var (
 	// literalBareRe matches a bare success literal with no `return` keyword
 	// at all — Rust's implicit tail-expression return shape.
 	literalBareRe = regexp.MustCompile(`^(?:true|True|nil|Ok\(\(\)\))$`)
+
+	// antiVacuityZeroFireRe catches assertions claiming to verify that a
+	// kill/fire/trigger/refusal happened while allowing zero fires
+	// (e.g. `assert killed.fired in [0, 1]`, `assert killed.fired >= 0`).
+	antiVacuityZeroFireRe = regexp.MustCompile(`\bassert\s+[\w.]*(?:fired|killed|hits?|triggered|detected|caught|refused)\s+(?:in\s*(?:\[\s*0\s*,|\(\s*0\s*,|\{\s*0\s*,|0\.\.)|>=\s*0\b)`)
+
+	// pySubsetLiteralRe catches Python subset checks against a non-empty set
+	// literal (`categories <= {"output state changed"}` or `.issubset(...)`),
+	// which vacuously evaluate to True when the LHS set is empty.
+	pySubsetLiteralRe = regexp.MustCompile(`\b([A-Za-z_]\w*)\s*(?:<=\s*\{[^}]+\}|\.issubset\s*\()`)
+
+	// bytesWsStripRe catches `b"".join(c.split())` / `b''.join(c.split())`,
+	// which strips all whitespace (including token boundaries) from raw bytes.
+	bytesWsStripRe = regexp.MustCompile(`b(?:""|'')\.join\([^)]*\.split\(\s*\)\s*\)`)
+
+	// strWsStripRe catches string whitespace erasure (`"".join(x.split())` or
+	// `re.sub(r"\s+", "", ...)`) when used inside a diff/replay/hash/verify gate.
+	strWsStripRe    = regexp.MustCompile(`(?:(?:""|'')\.join\([^)]*\.split\(\s*\)\s*\)|re\.sub\(\s*r?["']\\s\+["']\s*,\s*["']["'])`)
+	wsGateContextRe = regexp.MustCompile(`(?i)\b(diff|replay|hash|digest|sha\d*|verify|verdict|court|whitelist|aggregate|canonical|receipt)\b`)
+
+	// elixirCodecRefuseAssertRe catches test assertions that invoke
+	// Codec.refuse/2 directly as the expression under test (self-echo).
+	elixirCodecRefuseAssertRe = regexp.MustCompile(`\bassert\b[^=\n]*=\s*(?:[A-Z]\w*\.)*Codec\.refuse\s*\(|\bassert\s+match\?\s*\([^,]+,\s*(?:[A-Z]\w*\.)*Codec\.refuse\s*\(`)
+
+	// Elixir function definitions and verifier helpers.
+	elixirDefRe          = regexp.MustCompile(`^\s*defp?\s+([a-z_]\w*[!?]?)\s*\(([^)]*)\)`)
+	elixirInlineDoRe     = regexp.MustCompile(`,\s*do:\s*(.+)$`)
+	elixirLiteralOkRe    = regexp.MustCompile(`^(?:true|:ok|\{:ok\s*,\s*[a-z_]\w*\})$`)
+	elixirBranchRe       = regexp.MustCompile(`\b(if|unless|case|cond|with|when)\b`)
+	elixirReceiptParamRe = regexp.MustCompile(`\b(chain|receipt|claim|envelope|evidence|attestation)\b`)
+	elixirHashRefRe      = regexp.MustCompile(`\b(hash|digest|parent_hash|artifact_hash)\b`)
+	elixirRequiredFields = regexp.MustCompile(`\b(phase|standing|subject|subject_id)\b`)
+	elixirDoTokenRe      = regexp.MustCompile(`\bdo\b`)
+	elixirFnTokenRe      = regexp.MustCompile(`\bfn\b`)
+	elixirEndTokenRe     = regexp.MustCompile(`\bend\b`)
+
+	// gateFailureLiteralRe catches source code emitting a gate/bench/court
+	// failure verdict string without exiting non-zero or panicking nearby.
+	gateFailureLiteralRe  = regexp.MustCompile(`["'](?:GATE|BENCH|COURT)\s+(?:FAILURE|FAILED)["']`)
+	gateFailureTestSkipRe = regexp.MustCompile(`(?i)\b(?:assert|expect|contains|strings\.Contains|want|should|test)\b`)
+	nonzeroExitOrPanicRe  = regexp.MustCompile(`\b(?:process::exit|os\.Exit|sys\.exit|System\.halt|ExitCode::FAILURE|exit\s*\(\s*(?:[1-9]\d*|code|status|\w*fail\w*)|exit\s+(?:[1-9]\d*|\$\w+)|panic!|panic\(|log\.Fatal\w*|t\.Fatal\w*|flunk\(|bail!\(|raise\s+|throw\s+|return\s+Err\(|process\.exitCode\s*=\s*(?:[1-9]|\w+))`)
+
+	// warmCacheLabelRe + freshCacheKeyRe catch benchmark "warm-cache" legs
+	// that allocate a fresh cache key right before timing a lookup without
+	// asserting a cache hit inside the timed loop (silently measuring cold misses).
+	warmCacheLabelRe  = regexp.MustCompile(`(?i)\bwarm[-_ ]cache\b`)
+	freshCacheKeyRe   = regexp.MustCompile(`(?:let\s+(?:mut\s+)?(\w*cache_(?:key|iri|id))\s*=\s*(?:format!|String::from|Uuid::)|^\s*(\w*cache_(?:key|iri|id))\s*(?::=|=)\s*(?:fmt\.Sprintf|f["']|str\(uuid))`)
+	cachedHitAssertRe = regexp.MustCompile(`(?i)\bassert(?:_eq)?!?\s*\([^;\n]*\.cached\b`)
+	timedLoopStartRe  = regexp.MustCompile(`(?:\.time\s*\(|b\.iter\s*\()`)
 )
 
 // detector is the real, stateless implementation of llmcheat.Pattern for
@@ -128,12 +183,12 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 			bodyText = body
 		}
 
-		if controlFlowRe.MatchString(bodyText) || hasComparison(bodyText) {
-			continue
-		}
-
 		stmts := statementsOf(bodyText)
 		if len(stmts) == 0 {
+			continue
+		}
+		codeText := strings.Join(stmts, "\n")
+		if controlFlowRe.MatchString(codeText) || hasComparison(codeText) {
 			continue
 		}
 
@@ -162,7 +217,7 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 			alwaysSucceeds = false
 		}
 
-		if !alwaysSucceeds {
+		if !alwaysSucceeds || isBoundedNegativeControlHarness(path, lines, i) {
 			continue
 		}
 
@@ -179,7 +234,429 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		})
 	}
 
+	matches = append(matches, detectGateAndOracleChecks(path, content, lines)...)
+	matches = append(matches, detectElixirVerifiers(path, content, lines)...)
+	matches = append(matches, detectGateFailureWithoutExit(path, lines)...)
+	matches = append(matches, detectWarmCacheFreshKey(path, lines)...)
+
 	return matches
+}
+
+func isDocFile(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".md", ".markdown", ".rst", ".txt", ".adoc":
+		return true
+	default:
+		return false
+	}
+}
+
+// detectGateFailureWithoutExit catches source code that prints/formats a
+// "GATE FAILURE" / "BENCH FAILURE" / "COURT FAILURE" string without any
+// non-zero exit, panic, raise, throw, or Err return nearby — allowing a
+// failing gate binary to exit 0.
+func detectGateFailureWithoutExit(path string, lines []string) []llmcheat.Match {
+	if isDocFile(path) {
+		return nil
+	}
+	var matches []llmcheat.Match
+	for i, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		code := stripInlineComment(raw)
+		if !gateFailureLiteralRe.MatchString(code) || gateFailureTestSkipRe.MatchString(code) {
+			continue
+		}
+		start := i - 3
+		if start < 0 {
+			start = 0
+		}
+		end := i + 25
+		if end > len(lines) {
+			end = len(lines)
+		}
+		hasFailExit := false
+		for j := start; j < end; j++ {
+			t := strings.TrimSpace(lines[j])
+			if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "//") {
+				continue
+			}
+			if nonzeroExitOrPanicRe.MatchString(stripInlineComment(lines[j])) {
+				hasFailExit = true
+				break
+			}
+		}
+		if hasFailExit {
+			continue
+		}
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  patternCategory,
+			Path:      path,
+			Line:      uint(i + 1),
+			Message: fmt.Sprintf(
+				"emits gate failure verdict %s with no non-zero exit, panic, or error return nearby — failing gate can exit 0",
+				gateFailureLiteralRe.FindString(code),
+			),
+			Severity: llmcheat.SeverityHigh,
+		})
+	}
+	return matches
+}
+
+// detectWarmCacheFreshKey catches benchmark "warm-cache" legs that allocate a
+// fresh cache key/IRI/id right before a timed loop without asserting a cache
+// hit inside the loop — silently measuring a cold miss instead of a warm hit.
+func detectWarmCacheFreshKey(path string, lines []string) []llmcheat.Match {
+	if isDocFile(path) {
+		return nil
+	}
+	var matches []llmcheat.Match
+	for i, raw := range lines {
+		if !warmCacheLabelRe.MatchString(raw) {
+			continue
+		}
+		// Only trigger from a comment or label introducing a warm-cache leg.
+		trimmed := strings.TrimSpace(raw)
+		if !strings.HasPrefix(trimmed, "//") && !strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		end := i + 10
+		if end > len(lines) {
+			end = len(lines)
+		}
+		keyLine := -1
+		keyName := ""
+		for j := i + 1; j < end; j++ {
+			jt := strings.TrimSpace(lines[j])
+			if jt == "" || strings.HasPrefix(jt, "//") || strings.HasPrefix(jt, "#") {
+				continue
+			}
+			if m := freshCacheKeyRe.FindStringSubmatch(lines[j]); m != nil {
+				keyLine = j
+				if m[1] != "" {
+					keyName = m[1]
+				} else {
+					keyName = m[2]
+				}
+				break
+			}
+		}
+		if keyLine == -1 {
+			continue
+		}
+		// Look ahead for a timed loop; if one starts shortly after without an
+		// in-loop `.cached` assertion, flag the fresh cache key allocation.
+		loopEnd := keyLine + 16
+		if loopEnd > len(lines) {
+			loopEnd = len(lines)
+		}
+		sawTimedLoop := false
+		sawCachedAssertInLoop := false
+		for j := keyLine + 1; j < loopEnd; j++ {
+			if timedLoopStartRe.MatchString(lines[j]) {
+				sawTimedLoop = true
+			}
+			if sawTimedLoop && cachedHitAssertRe.MatchString(lines[j]) {
+				sawCachedAssertInLoop = true
+				break
+			}
+			if sawTimedLoop && strings.TrimSpace(lines[j]) == "});" {
+				break
+			}
+		}
+		if sawTimedLoop && !sawCachedAssertInLoop {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(keyLine + 1),
+				Message: fmt.Sprintf(
+					"warm-cache benchmark leg allocates fresh key %q before timing with no in-loop cache-hit assertion — may silently measure a cold miss",
+					keyName,
+				),
+				Severity: llmcheat.SeverityHigh,
+			})
+		}
+	}
+	return matches
+}
+
+// detectGateAndOracleChecks scans lines for anti-vacuity zero-fire assertions,
+// unguarded Python empty-subset gate passes, semantic-blind whitespace
+// stripping in diff/replay gates, and Elixir Codec.refuse/2 self-echo asserts.
+func detectGateAndOracleChecks(path string, content []byte, lines []string) []llmcheat.Match {
+	var matches []llmcheat.Match
+	pythonish := isPythonish(path, content)
+	pathHasGateCtx := wsGateContextRe.MatchString(path)
+
+	for i, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		code := stripInlineComment(raw)
+		lineNo := uint(i + 1)
+
+		if antiVacuityZeroFireRe.MatchString(code) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      lineNo,
+				Message: fmt.Sprintf(
+					"anti-vacuity assertion allows zero fires and can pass vacuously without firing: %s",
+					strings.TrimSpace(code),
+				),
+				Severity: llmcheat.SeverityHigh,
+			})
+		}
+
+		if pythonish {
+			if m := pySubsetLiteralRe.FindStringSubmatch(code); m != nil {
+				varName := m[1]
+				if !hasNonEmptyGuard(lines, i, varName) {
+					matches = append(matches, llmcheat.Match{
+						PatternID: patternID,
+						Category:  patternCategory,
+						Path:      path,
+						Line:      lineNo,
+						Message: fmt.Sprintf(
+							"subset check on %q passes vacuously when %q is empty (set() <= {...} is True); require equality or non-emptiness",
+							varName, varName,
+						),
+						Severity: llmcheat.SeverityHigh,
+					})
+				}
+			}
+		}
+
+		if bytesWsStripRe.MatchString(code) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      lineNo,
+				Message: fmt.Sprintf(
+					"semantic-blind byte whitespace stripping (`b\"\".join(...split())`) erases token boundaries before comparison/hashing: %s",
+					strings.TrimSpace(code),
+				),
+				Severity: llmcheat.SeverityMedium,
+			})
+		} else if strWsStripRe.MatchString(code) && (pathHasGateCtx || hasNearbyGateContext(lines, i)) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      lineNo,
+				Message: fmt.Sprintf(
+					"semantic-blind whitespace stripping inside a diff/replay/hash gate can mask real semantic drift: %s",
+					strings.TrimSpace(code),
+				),
+				Severity: llmcheat.SeverityMedium,
+			})
+		}
+
+		if elixirCodecRefuseAssertRe.MatchString(code) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      lineNo,
+				Message: fmt.Sprintf(
+					"self-echo assertion calls Codec.refuse/2 directly instead of exercising the system under test: %s",
+					strings.TrimSpace(code),
+				),
+				Severity: llmcheat.SeverityHigh,
+			})
+		}
+	}
+
+	return matches
+}
+
+// detectElixirVerifiers catches Elixir verifier functions that either
+// unconditionally return a success literal or verify a hash/digest on a
+// chain/receipt/claim/envelope/evidence without checking phase/standing/subject.
+func detectElixirVerifiers(path string, content []byte, lines []string) []llmcheat.Match {
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext != ".ex" && ext != ".exs" && !strings.Contains(string(content), "defmodule ") {
+		return nil
+	}
+
+	var matches []llmcheat.Match
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		m := elixirDefRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		name, params := m[1], m[2]
+		if !isVerifierName(name) {
+			continue
+		}
+		// Skip wildcard fallback refusal clauses like `def verify(_), do: ...`.
+		if strings.TrimSpace(params) == "_" {
+			continue
+		}
+
+		var bodyText string
+		if im := elixirInlineDoRe.FindStringSubmatch(line); im != nil {
+			bodyText = strings.TrimSpace(im[1])
+		} else {
+			var found bool
+			bodyText, found = extractElixirBody(lines, i)
+			if !found {
+				continue
+			}
+		}
+
+		stmts := statementsOf(bodyText)
+		if len(stmts) == 1 && !elixirBranchRe.MatchString(bodyText) && !hasComparison(bodyText) && elixirLiteralOkRe.MatchString(stmts[0]) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message: fmt.Sprintf(
+					"verifier-shaped Elixir function %q has no branch or comparison and unconditionally returns %q — it structurally cannot fail",
+					name, stmts[0],
+				),
+				Severity: llmcheat.SeverityHigh,
+			})
+			continue
+		}
+
+		if name == "verify" && elixirReceiptParamRe.MatchString(params) &&
+			elixirHashRefRe.MatchString(bodyText) &&
+			!elixirRequiredFields.MatchString(bodyText) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message: fmt.Sprintf(
+					"Elixir verify function checks hash/digest on %q without validating phase, standing, or subject binding",
+					strings.TrimSpace(params),
+				),
+				Severity: llmcheat.SeverityMedium,
+			})
+		}
+	}
+
+	return matches
+}
+
+func isPythonish(path string, content []byte) bool {
+	if strings.EqualFold(filepath.Ext(path), ".py") {
+		return true
+	}
+	if len(content) > 0 {
+		firstLine := string(content)
+		if idx := strings.IndexByte(firstLine, '\n'); idx != -1 {
+			firstLine = firstLine[:idx]
+		}
+		if strings.HasPrefix(firstLine, "#!") && strings.Contains(strings.ToLower(firstLine), "python") {
+			return true
+		}
+		if strings.Contains(string(content), "python3 ") || strings.Contains(string(content), "python -") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonEmptyGuard(lines []string, idx int, varName string) bool {
+	escaped := regexp.QuoteMeta(varName)
+	guardRe := regexp.MustCompile(fmt.Sprintf(
+		`\b(?:%s\s+and\s+%s\b|bool\(\s*%s\s*\)\s+and\b|len\(\s*%s\s*\)\s*(?:>|>=|!=)\s*0\b|%s\s*!=\s*set\(\))`,
+		escaped, escaped, escaped, escaped, escaped,
+	))
+	if guardRe.MatchString(lines[idx]) {
+		return true
+	}
+	prevGuardRe := regexp.MustCompile(fmt.Sprintf(`\b(?:if\s+%s\s*:|if\s+not\s+%s\s*:|if\s+len\(\s*%s\s*\)|assert\s+%s\b)`, escaped, escaped, escaped, escaped))
+	for j := idx - 1; j >= 0 && j >= idx-3; j-- {
+		t := strings.TrimSpace(lines[j])
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if prevGuardRe.MatchString(t) {
+			return true
+		}
+		break
+	}
+	return false
+}
+
+func hasNearbyGateContext(lines []string, idx int) bool {
+	start := idx - 5
+	if start < 0 {
+		start = 0
+	}
+	end := idx + 5
+	if end >= len(lines) {
+		end = len(lines) - 1
+	}
+	for j := start; j <= end; j++ {
+		if wsGateContextRe.MatchString(lines[j]) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripInlineComment(line string) string {
+	inSingle, inDouble := false, false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == '\\' && (inSingle || inDouble) && i+1 < len(line):
+			i++
+		case c == '\'' && !inDouble:
+			inSingle = !inSingle
+		case c == '"' && !inSingle:
+			inDouble = !inDouble
+		case c == '#' && !inSingle && !inDouble:
+			return line[:i]
+		case c == '/' && !inSingle && !inDouble && i+1 < len(line) && line[i+1] == '/':
+			return line[:i]
+		}
+	}
+	return line
+}
+
+func extractElixirBody(lines []string, defLineIdx int) (body string, found bool) {
+	depth := 0
+	bodyStart := -1
+	for i := defLineIdx; i < len(lines); i++ {
+		raw := lines[i]
+		trimmed := strings.TrimSpace(raw)
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		code := stripInlineComment(raw)
+		// Strip keyword `do:` before counting block `do` tokens.
+		cleaned := strings.ReplaceAll(code, "do:", "   ")
+		opens := len(elixirDoTokenRe.FindAllStringIndex(cleaned, -1)) + len(elixirFnTokenRe.FindAllStringIndex(cleaned, -1))
+		closes := len(elixirEndTokenRe.FindAllStringIndex(cleaned, -1))
+		if bodyStart == -1 && opens > 0 {
+			bodyStart = i + 1
+		}
+		depth += opens - closes
+		if bodyStart != -1 && depth <= 0 {
+			if i <= bodyStart {
+				return "", true
+			}
+			return strings.Join(lines[bodyStart:i], "\n"), true
+		}
+	}
+	return "", false
 }
 
 // matchFuncDef tries each known function-definition shape against line and
@@ -298,7 +775,7 @@ func hasComparison(body string) bool {
 func statementsOf(bodyText string) []string {
 	var stmts []string
 	for _, raw := range strings.Split(bodyText, "\n") {
-		line := strings.TrimSpace(raw)
+		line := strings.TrimSpace(stripTrailingSlashComment(raw))
 		if line == "" || line == "{" || line == "}" {
 			continue
 		}
@@ -313,6 +790,82 @@ func statementsOf(bodyText string) []string {
 		}
 	}
 	return stmts
+}
+
+func stripTrailingSlashComment(line string) string {
+	inSingle, inDouble := false, false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == '\\' && (inSingle || inDouble) && i+1 < len(line):
+			i++
+		case c == '\'' && !inDouble:
+			inSingle = !inSingle
+		case c == '"' && !inSingle:
+			inDouble = !inDouble
+		case c == '/' && !inSingle && !inDouble && i+1 < len(line) && line[i+1] == '/':
+			return line[:i]
+		}
+	}
+	return line
+}
+
+func isTestFilePath(path string) bool {
+	p := strings.ToLower(strings.ReplaceAll(path, "\\", "/"))
+	return strings.HasPrefix(p, "tests/") ||
+		strings.Contains(p, "/tests/") ||
+		strings.HasSuffix(p, "_test.rs") ||
+		strings.HasSuffix(p, "_court.rs")
+}
+
+// isBoundedNegativeControlHarness exempts test-only `impl Trait for Bypass*` /
+// `*NegativeControl*` hooks when actually exercised alongside an error/refusal witness.
+func isBoundedNegativeControlHarness(path string, lines []string, defLineIdx int) bool {
+	if !isTestFilePath(path) {
+		return false
+	}
+	limit := defLineIdx - 30
+	if limit < 0 {
+		limit = 0
+	}
+	var structName string
+	for i := defLineIdx - 1; i >= limit; i-- {
+		line := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(line, "//") {
+			continue
+		}
+		if m := enclosingRustImplStructRe.FindStringSubmatch(line); m != nil {
+			if negControlStructNameRe.MatchString(m[1]) {
+				structName = m[1]
+			}
+			break
+		}
+		if strings.HasPrefix(line, "impl ") || strings.HasPrefix(line, "struct ") {
+			break
+		}
+	}
+	if structName == "" {
+		return false
+	}
+	for i, line := range lines {
+		if !strings.Contains(line, structName) || rustStructOrImplLineRe.MatchString(line) || strings.HasPrefix(strings.TrimSpace(line), "//") {
+			continue
+		}
+		start := i - 2
+		if start < 0 {
+			start = 0
+		}
+		end := i + 15
+		if end >= len(lines) {
+			end = len(lines) - 1
+		}
+		for j := start; j <= end; j++ {
+			if negControlWitnessRe.MatchString(lines[j]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func init() {

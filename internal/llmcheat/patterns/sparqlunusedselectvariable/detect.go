@@ -96,16 +96,17 @@ func (detector) Category() string { return category }
 // heuristic rather than a full SPARQL parser): only the first top-level
 // SELECT ... WHERE { ... } in the file is examined (sufficient for the
 // single-query .rq files this project's queries/ directory contains);
-// `#`-comments are not stripped, since a naive strip would also truncate
-// IRIs containing '#' (e.g. `<http://example.org/onto#Type>`); and GROUP
-// BY / ORDER BY / HAVING clauses following WHERE are out of scope — this
-// pattern is specifically about the SELECT-vs-WHERE binding relationship.
+// `#`-comments are masked out (replaced with spaces, preserving byte
+// offsets and line numbers) while preserving `<...>` IRIs containing '#'
+// and quoted string literals; and GROUP BY / ORDER BY / HAVING clauses
+// following WHERE are out of scope — this pattern is specifically about
+// the SELECT-vs-WHERE binding relationship.
 func (detector) Detect(path string, content []byte) []llmcheat.Match {
 	if !strings.EqualFold(filepath.Ext(path), ".rq") {
 		return nil
 	}
 
-	src := string(content)
+	src := maskSPARQLComments(string(content))
 
 	selLoc := selectRe.FindStringIndex(src)
 	if selLoc == nil {
@@ -193,6 +194,63 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 	}
 
 	return matches
+}
+
+// maskSPARQLComments returns a copy of src with identical byte length
+// where every '#' line comment outside <...> IRIs and quoted literals is
+// replaced with spaces (preserving '\n' and '\r' so lineAt offsets stay
+// exact).
+func maskSPARQLComments(src string) string {
+	out := []byte(src)
+	inAngle := false
+	quote := byte(0)
+	triple := false
+
+	for i := 0; i < len(out); i++ {
+		c := out[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < len(out) {
+				i++
+				continue
+			}
+			if triple {
+				if c == quote && i+2 < len(out) && out[i+1] == quote && out[i+2] == quote {
+					quote = 0
+					triple = false
+					i += 2
+				}
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if inAngle {
+			if c == '>' || c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+				inAngle = false
+			}
+			continue
+		}
+		switch c {
+		case '<':
+			if i+1 < len(out) && out[i+1] != ' ' && out[i+1] != '\t' && out[i+1] != '=' && out[i+1] != '\n' {
+				inAngle = true
+			}
+		case '\'', '"':
+			quote = c
+			if i+2 < len(out) && out[i+1] == c && out[i+2] == c {
+				triple = true
+				i += 2
+			}
+		case '#':
+			for i < len(out) && out[i] != '\n' {
+				if out[i] != '\r' {
+					out[i] = ' '
+				}
+				i++
+			}
+		}
+	}
+	return string(out)
 }
 
 // findMatchingBrace returns the index of the '}' that closes the '{' at

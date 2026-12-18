@@ -199,6 +199,89 @@ func TestDetect_IDAndCategory(t *testing.T) {
 	}
 }
 
+func TestDetect_HashAlgoMismatch_FunctionsAndFields(t *testing.T) {
+	dirtyRust := []byte(`pub fn blake3_hex(data: &[u8]) -> String {
+    // TODO: switch from sha512 to blake3
+    let digest = Sha512::digest(data);
+    hex::encode(digest)
+}
+
+pub const fn receipt_blake3(data: &[u8]) -> [u8; 32] {
+    sha512_32(data)
+}
+
+fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    *blake3::hash(data).as_bytes()
+}
+
+fn build_receipt(bytes: &[u8]) -> Receipt {
+    Receipt {
+        receipt_blake3: sha512_32(bytes),
+        payload_blake3: blake3::hash(bytes).into(),
+    }
+}
+`)
+	matches := d.Detect("src/receipt.rs", dirtyRust)
+	if len(matches) != 4 {
+		t.Fatalf("expected 4 hash-mismatch findings in dirty Rust fixture, got %d: %+v", len(matches), matches)
+	}
+	wantLines := []uint{1, 7, 11, 17}
+	for i, wantLine := range wantLines {
+		assertMatch(t, matches[i], wantLine)
+		if matches[i].Severity != llmcheat.SeverityHigh {
+			t.Errorf("matches[%d].Severity = %q, want %q", i, matches[i].Severity, llmcheat.SeverityHigh)
+		}
+	}
+
+	dirtyGo := []byte("package hash\n\nfunc payloadBlake3(data []byte) string {\n\tsum := sha256.Sum256(data)\n\treturn hex.EncodeToString(sum[:])\n}\n")
+	goMatches := d.Detect("pkg/hash.go", dirtyGo)
+	if len(goMatches) != 1 {
+		t.Fatalf("expected 1 hash-mismatch finding in dirty Go fixture, got %d: %+v", len(goMatches), goMatches)
+	}
+	assertMatch(t, goMatches[0], 3)
+
+	dirtyPy := []byte("def blake3_hex(data):\n    return hashlib.sha512(data).hexdigest()\n")
+	pyMatches := d.Detect("app/hash.py", dirtyPy)
+	if len(pyMatches) != 1 {
+		t.Fatalf("expected 1 hash-mismatch finding in dirty Python fixture, got %d: %+v", len(pyMatches), pyMatches)
+	}
+	assertMatch(t, pyMatches[0], 1)
+}
+
+func TestDetect_HashAlgoMismatch_CleanCases(t *testing.T) {
+	cleanRust := []byte(`pub fn blake3_hex(data: &[u8]) -> String {
+    // NOT using sha512 anymore
+    blake3::hash(data).to_hex().to_string()
+}
+
+pub fn sha256_to_blake3(data: &[u8]) -> [u8; 32] {
+    sha256_bytes(data)
+}
+
+pub fn blake3_with_audit(data: &[u8]) -> [u8; 32] {
+    let _legacy = sha512_32(data);
+    *blake3::hash(data).as_bytes()
+}
+
+pub fn blake3_via_field(hasher: &Hasher, data: &[u8]) -> String {
+    hex::encode(hasher.digest(data))
+}
+
+fn eq_check(blake3_hash: &str, sha512_hash: &str) -> bool {
+    blake3_hash == sha512_hash
+}
+
+fn build_receipt(bytes: &[u8]) -> Receipt {
+    Receipt {
+        payload_blake3: blake3::hash(bytes).into(), // replaces sha512
+    }
+}
+`)
+	if matches := d.Detect("src/receipt.rs", cleanRust); len(matches) != 0 {
+		t.Fatalf("expected 0 matches for clean hash functions/fields, got %d: %+v", len(matches), matches)
+	}
+}
+
 // Compile-time assertion that detector really implements llmcheat.Pattern —
 // mirrors the interface contract without needing the global registry.
 var _ llmcheat.Pattern = detector{}

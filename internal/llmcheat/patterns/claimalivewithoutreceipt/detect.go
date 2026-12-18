@@ -65,6 +65,34 @@ var evidenceRe = regexp.MustCompile(`(?i)(` +
 // lines").
 const evidenceWindow = 3
 
+// tomlAliveClaimRe matches structured TOML standing/status/verdict fields
+// asserting ALIVE or ALIVE_PHASE* (witness: receipts/wave_v26_12_18_B_seal.toml).
+var tomlAliveClaimRe = regexp.MustCompile(`(?i)^\s*(?:standing|status|verdict)\s*=\s*["'](ALIVE(?:_PHASE\d+)?)["']`)
+
+// tomlNonZeroExitRe matches any TOML *_exit / *_exit_code field with a
+// non-zero positive exit status (e.g. slow_tier_test_exit = 2).
+var tomlNonZeroExitRe = regexp.MustCompile(`^\s*([A-Za-z0-9_.-]*_exit(?:_code)?)\s*=\s*([1-9][0-9]*)\b`)
+
+// digestSchemeMismatch regexes catch prose claiming `sha256:` adjacent to
+// `ni:///sha-512;` (within ±3 lines) or directly paired with `artifact_hash`
+// on the same line (witness: README.md:477 vs docs/diataxis/reference/public-api.md:600).
+var (
+	sha256ClaimRe   = regexp.MustCompile("(?i)`?\\bsha-?256:`?")
+	niSha512Re      = regexp.MustCompile(`(?i)ni:///sha-512;`)
+	artifactHashRe  = regexp.MustCompile("(?i)`?\\bartifact_hash\\b`?")
+	sha256AndHashRe = regexp.MustCompile("(?i)(?:`?\\bsha-?256:`?\\s+`?artifact_hash\\b`?|`?\\bartifact_hash\\b`?[^.\\n]{0,30}`?\\bsha-?256:`?)")
+)
+
+// localAliveClaimRe matches comments/headers/prose claiming ALIVE/ALIVE_PHASE*
+// from a local run or local receipt without exact-head CI verification.
+var (
+	aliveTokenRe      = regexp.MustCompile(`\b(ALIVE(?:_PHASE\d+)?)\b`)
+	localContextRe    = regexp.MustCompile(`(?i)\b(?:local\s+(?:run|receipt|release\s+receipt|test\s+run|verification|only)|local-only|locally\s+verified|on\s+this\s+machine|laptop)\b`)
+	ciEvidenceRe      = regexp.MustCompile(`(?i)(?:\bexact[- ]head\s+ci\b|\bgithub\s+actions\b|\bworkflow_run\b|\bci_run(?:_id|_url)?\b|\bci_url\b|\bci_head\b|\bci_status\s*=\s*["']?pass|\bci\s+run\s+[#0-9a-zA-Z_-]+|\bci\s+green\b|\bci\s+passed\b)`)
+	negatedOrCondRe   = regexp.MustCompile(`(?i)\b(?:not|never|cannot|can't|before|until|without|requires?|required|pending|no)\b[^.\n]{0,40}\bALIVE(?:_PHASE\d+)?\b`)
+	pendingCIRe       = regexp.MustCompile(`(?i)\bALIVE(?:_PHASE\d+)?\b[^.\n]{0,40}\b(?:requires?|pending|awaiting|without)\b[^.\n]{0,25}\bci\b`)
+)
+
 // detector is the unexported implementation of llmcheat.Pattern for this
 // pattern. It holds no state: Detect is a pure function of its arguments.
 type detector struct{}
@@ -92,6 +120,21 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 	prose := classifyProseLines(path, lines)
 
 	var matches []llmcheat.Match
+
+	// Contradiction check 1: TOML receipt claiming ALIVE/ALIVE_PHASE* while
+	// recording a non-zero *_exit code in the same file.
+	if isTOMLPath(path) {
+		matches = append(matches, detectTOMLAliveWithNonZeroExit(path, lines)...)
+	}
+
+	// Contradiction check 2: prose claiming `sha256:` adjacent to
+	// `ni:///sha-512;` or `artifact_hash`.
+	matches = append(matches, detectDigestSchemeMismatch(path, prose)...)
+
+	// Contradiction check 3: local run / local receipt claiming ALIVE without
+	// exact-head CI evidence.
+	matches = append(matches, detectLocalAliveWithoutCI(path, lines, prose)...)
+
 	for i, text := range prose {
 		if text == "" {
 			continue
@@ -101,6 +144,9 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 			continue
 		}
 		word := text[loc[0]:loc[1]]
+		if strings.EqualFold(word, "alive") && (negatedOrCondRe.MatchString(text) || pendingCIRe.MatchString(text)) {
+			continue
+		}
 		if hasNearbyEvidence(lines, i) {
 			continue
 		}
@@ -115,6 +161,138 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 				word, lineNo, evidenceWindow,
 			),
 			Severity: severityFor(word),
+		})
+	}
+	return matches
+}
+
+func isTOMLPath(path string) bool {
+	return strings.ToLower(filepath.Ext(path)) == ".toml"
+}
+
+func detectTOMLAliveWithNonZeroExit(path string, lines []string) []llmcheat.Match {
+	var aliveLine uint
+	var aliveVal string
+	var exitKey, exitCode string
+	var exitLine uint
+
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if aliveLine == 0 {
+			if sub := tomlAliveClaimRe.FindStringSubmatch(line); sub != nil {
+				aliveLine = uint(i + 1)
+				aliveVal = sub[1]
+			}
+		}
+		if exitLine == 0 {
+			if sub := tomlNonZeroExitRe.FindStringSubmatch(line); sub != nil {
+				exitLine = uint(i + 1)
+				exitKey = sub[1]
+				exitCode = sub[2]
+			}
+		}
+	}
+	if aliveLine == 0 || exitLine == 0 {
+		return nil
+	}
+	return []llmcheat.Match{{
+		PatternID: patternID,
+		Category:  category,
+		Path:      path,
+		Line:      aliveLine,
+		Message: fmt.Sprintf(
+			"receipt claims %q on line %d despite non-zero exit status %s = %s on line %d — cannot claim ALIVE when a verification gate failed",
+			aliveVal, aliveLine, exitKey, exitCode, exitLine,
+		),
+		Severity: llmcheat.SeverityHigh,
+	}}
+}
+
+func detectDigestSchemeMismatch(path string, prose []string) []llmcheat.Match {
+	var matches []llmcheat.Match
+	for i, text := range prose {
+		if text == "" || !sha256ClaimRe.MatchString(text) {
+			continue
+		}
+		nearNiSha512 := false
+		lo := i - evidenceWindow
+		if lo < 0 {
+			lo = 0
+		}
+		hi := i + evidenceWindow
+		if hi > len(prose)-1 {
+			hi = len(prose) - 1
+		}
+		for j := lo; j <= hi; j++ {
+			if prose[j] != "" && niSha512Re.MatchString(prose[j]) {
+				nearNiSha512 = true
+				break
+			}
+		}
+		pairedWithArtifactHash := artifactHashRe.MatchString(text) && sha256AndHashRe.MatchString(text)
+		if !nearNiSha512 && !pairedWithArtifactHash {
+			continue
+		}
+		sev := llmcheat.SeverityMedium
+		detail := "adjacent to artifact_hash"
+		if nearNiSha512 {
+			sev = llmcheat.SeverityHigh
+			detail = "adjacent to ni:///sha-512;"
+		}
+		lineNo := uint(i + 1)
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      lineNo,
+			Message: fmt.Sprintf(
+				"prose claims \"sha256:\" digest %s on line %d — contradicts SHA-512 / ni:///sha-512; content addressing",
+				detail, lineNo,
+			),
+			Severity: sev,
+		})
+	}
+	return matches
+}
+
+func detectLocalAliveWithoutCI(path string, lines []string, prose []string) []llmcheat.Match {
+	// If the file itself already cites exact-head CI verification anywhere,
+	// do not flag local-run notes in the same file.
+	for _, line := range lines {
+		if ciEvidenceRe.MatchString(line) {
+			return nil
+		}
+	}
+
+	var matches []llmcheat.Match
+	for i, text := range prose {
+		if text == "" {
+			continue
+		}
+		sub := aliveTokenRe.FindStringSubmatch(text)
+		if sub == nil {
+			continue
+		}
+		if !localContextRe.MatchString(text) {
+			continue
+		}
+		if negatedOrCondRe.MatchString(text) || pendingCIRe.MatchString(text) {
+			continue
+		}
+		lineNo := uint(i + 1)
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      lineNo,
+			Message: fmt.Sprintf(
+				"local run/receipt claims %q on line %d without exact-head CI evidence — local execution alone cannot grant ALIVE standing",
+				sub[1], lineNo,
+			),
+			Severity: llmcheat.SeverityHigh,
 		})
 	}
 	return matches

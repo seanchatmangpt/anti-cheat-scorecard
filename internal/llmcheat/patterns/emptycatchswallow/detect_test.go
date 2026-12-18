@@ -397,3 +397,119 @@ func TestPattern_IDAndCategory(t *testing.T) {
 		t.Errorf("patternCategory const = %q, want %q", patternCategory, "hollow-implementation")
 	}
 }
+
+func TestDetect_ElixirWitnesses(t *testing.T) {
+	tests := []struct {
+		name      string
+		path      string
+		src       string
+		wantCount int
+	}{
+		{
+			name: "dirty: _ = mod.mark_undone(...) followed by :ok",
+			path: "lib/ash_pplan/reactor/durable/run.ex",
+			src: `def mark_undone(%{durable: %{store: store, store_module: mod, run_id: run_id}}, name) do
+  _ = mod.mark_undone(store, run_id, Key.for_name(name), Clock.now())
+  :ok
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "clean: mod.mark_undone propagates error instead of discarding",
+			path: "lib/ash_pplan/reactor/durable/run.ex",
+			src: `def mark_undone(%{durable: %{store: store, store_module: mod, run_id: run_id}}, name) do
+  case mod.mark_undone(store, run_id, Key.for_name(name), Clock.now()) do
+    {:ok, _} -> :ok
+    {:error, _} = err -> err
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "dirty: else _ discards underlying Ash error",
+			path: "lib/ash_pplan/vsm/reactors/homeostatic_cycle.ex",
+			src: `def compensate(reason, %{system_id: id}, _ctx, _opts) do
+  with {:ok, sys} <- Ash.get(ViableSystem, id),
+       {:ok, _} <- Ash.update(sys, %{}, action: :quarantine) do
+    :ok
+  else
+    _ -> {:error, {:quarantine_transition_failed, reason}}
+  end
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "clean: else binds and preserves underlying Ash error",
+			path: "lib/ash_pplan/vsm/reactors/homeostatic_cycle.ex",
+			src: `def compensate(reason, %{system_id: id}, _ctx, _opts) do
+  with {:ok, sys} <- Ash.get(ViableSystem, id),
+       {:ok, _} <- Ash.update(sys, %{}, action: :quarantine) do
+    :ok
+  else
+    err -> {:error, {:quarantine_transition_failed, reason, err}}
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "dirty: invoke_on_expire return discarded while sealing :lease_expired_compensated",
+			path: "lib/ash_pplan/cron/lease.ex",
+			src: `defp sweep_expired(sid, row, table, now) do
+  :ets.insert(table, {tick_key(sid, now), :lease_expired_compensated, receipt})
+  invoke_on_expire(active.on_expire, receipt)
+  {:ok, %{row | active: nil}}
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "dirty: case invoke_on_expire logs warning and swallows error",
+			path: "lib/ash_pplan/cron/lease.ex",
+			src: `defp sweep_expired(sid, row, table, now) do
+  :ets.insert(table, {tick_key(sid, now), :lease_expired_compensated, receipt})
+  case invoke_on_expire(active.on_expire, receipt) do
+    {:error, reason} ->
+      Logger.warning("on_expire failed: #{inspect(reason)}")
+    _other ->
+      :ok
+  end
+  {:ok, %{row | active: nil}}
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "clean: case invoke_on_expire propagates error",
+			path: "lib/ash_pplan/cron/lease.ex",
+			src: `defp sweep_expired(sid, row, table, now) do
+  case invoke_on_expire(active.on_expire, receipt) do
+    :ok ->
+      :ets.insert(table, {tick_key(sid, now), :lease_expired_compensated, receipt})
+      {:ok, %{row | active: nil}}
+    {:error, reason} -> {:error, {:on_expire_failed, reason}}
+  end
+end
+`,
+			wantCount: 0,
+		},
+	}
+
+	d := detector{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			matches := d.Detect(tt.path, []byte(tt.src))
+			if len(matches) != tt.wantCount {
+				t.Fatalf("Detect(%s) = %d matches, want %d; matches=%+v", tt.path, len(matches), tt.wantCount, matches)
+			}
+			for _, m := range matches {
+				if m.PatternID != patternID || m.Category != patternCategory || m.Line == 0 {
+					t.Errorf("unexpected match metadata: %+v", m)
+				}
+			}
+		})
+	}
+}

@@ -41,6 +41,7 @@ package authoritytierviolation
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -95,6 +96,19 @@ var mutatingPatterns = []mutatingPattern{
 // a per-function doc comment, per the pattern's stated scope ("or containing
 // file/directory-implied name").
 var pathBoundaryPhraseRe = regexp.MustCompile(`(?i)read[-_]?only|select[-_]?only|construct[-_]?only|no[-_]?mutation`)
+
+// Elixir privilege-escalation and forged-authority checks (ash_pplan P0/P1 witnesses).
+var (
+	elixirPrivilegeContextRe = regexp.MustCompile(`\buse\s+Reactor\b|\bAsh\.(?:create|update|destroy|get|read|ActionInput)\b`)
+	elixirHardcodedActorRe   = regexp.MustCompile(`(?:\bactor:\s*|@actor\s+)%\{[^}]*\brole:\s*:(?:s3_star|s3|s5|admin|superuser|root|system)\b`)
+	elixirForgedCtxSetRe     = regexp.MustCompile(`\bcontext:\s*%\{\s*shared:\s*%\{[^}]*[a-z0-9_]*internal[a-z0-9_]*:\s*true\b`)
+	elixirForgedCtxReadRe    = regexp.MustCompile(`\bget_in\(\s*[^,\n]+,\s*\[:shared,\s*:[a-z0-9_]*internal[a-z0-9_]*\]\s*\)\s*==\s*true\b`)
+	elixirNonNilPolicyGateRe = regexp.MustCompile(`\bdef\s+(?:authorize|check_authority|permit|allow|verify_policy)\b[^\n]*\bwhen\s+not\s+is_nil\(\s*[a-z_]*policy[a-z_]*\s*\)\s*(?:,\s*do:\s*(?::ok|true)\b|do\s*:ok\b)`)
+	elixirNonNilPolicyLineRe = regexp.MustCompile(`\bwhen\s+not\s+is_nil\(\s*[a-z_]*policy[a-z_]*\s*\)\s*(?:,\s*do:\s*(?::ok|true)\b)`)
+	elixirAuthDefLineRe      = regexp.MustCompile(`\bdef\s+(?:authorize|check_authority|permit|allow|verify_policy)\b`)
+	elixirStacktraceCheckRe  = regexp.MustCompile(`\bProcess\.info\(\s*self\(\)\s*,\s*:current_stacktrace\s*\)`)
+	elixirAuthContextHintRe  = regexp.MustCompile(`(?i)\b(?:caller|unauthorized_caller|seal|hmac|mac|sign|oracle|authorize|admit|turnstile)\b`)
+)
 
 // detector is the real, stateless implementation of llmcheat.Pattern for
 // this pattern. It holds no fields because Detect is a pure function of its
@@ -195,7 +209,123 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		}
 	}
 
+	// Mechanism 3: Elixir authority-bypass & privilege-escalation witnesses.
+	if isElixirProdPath(path) {
+		matches = append(matches, detectElixirAuthority(path, lines)...)
+	}
+
 	return matches
+}
+
+func isElixirProdPath(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext == ".ex" {
+		return true
+	}
+	if ext != ".exs" {
+		return false
+	}
+	slashed := "/" + strings.ToLower(filepath.ToSlash(path))
+	return !strings.Contains(slashed, "/test/") && !strings.HasSuffix(slashed, "_test.exs")
+}
+
+func detectElixirAuthority(path string, lines []string) []llmcheat.Match {
+	content := strings.Join(lines, "\n")
+	hasPrivContext := elixirPrivilegeContextRe.MatchString(content)
+	var matches []llmcheat.Match
+	inDoc := false
+
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		// Skip Elixir heredoc @doc/@moduledoc blocks so prose examples do not trigger.
+		if strings.Count(trimmed, `"""`)%2 == 1 {
+			inDoc = !inDoc
+			continue
+		}
+		if inDoc || strings.HasPrefix(trimmed, "#") || trimmed == "" {
+			continue
+		}
+
+		// 1. Hardcoded privileged actor inside Reactor/Step/Ash modules.
+		if hasPrivContext && elixirHardcodedActorRe.MatchString(line) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message:   fmt.Sprintf("hardcoded privileged actor literal escalates authority inside Reactor/Ash module: %s", trimmed),
+				Severity:  llmcheat.SeverityHigh,
+			})
+		}
+
+		// 2. Caller-forged shared context internal bypass.
+		if elixirForgedCtxSetRe.MatchString(line) || elixirForgedCtxReadRe.MatchString(line) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message:   fmt.Sprintf("caller-forgeable shared context boolean bypasses authority check: %s", trimmed),
+				Severity:  llmcheat.SeverityHigh,
+			})
+		}
+
+		// 3. Authority gate accepting any non-nil policy (admits false/"").
+		if elixirNonNilPolicyGateRe.MatchString(line) || (elixirNonNilPolicyLineRe.MatchString(line) && nearbyMatch(lines, i, 3, elixirAuthDefLineRe)) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message:   fmt.Sprintf("authority gate accepts any non-nil policy value (including false or empty string): %s", trimmed),
+				Severity:  llmcheat.SeverityHigh,
+			})
+		}
+
+		// 4. Stacktrace inspection used as caller/signing authorization gate.
+		if elixirStacktraceCheckRe.MatchString(line) && nearbyWindowMatch(lines, i, 15, elixirAuthContextHintRe) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message:   fmt.Sprintf("Process.info(self(), :current_stacktrace) is used as a forgeable caller authorization check: %s", trimmed),
+				Severity:  llmcheat.SeverityHigh,
+			})
+		}
+	}
+
+	return matches
+}
+
+func nearbyMatch(lines []string, idx, back int, re *regexp.Regexp) bool {
+	start := idx - back
+	if start < 0 {
+		start = 0
+	}
+	for j := start; j <= idx; j++ {
+		if re.MatchString(lines[j]) {
+			return true
+		}
+	}
+	return false
+}
+
+func nearbyWindowMatch(lines []string, idx, radius int, re *regexp.Regexp) bool {
+	start := idx - radius
+	if start < 0 {
+		start = 0
+	}
+	end := idx + radius
+	if end >= len(lines) {
+		end = len(lines) - 1
+	}
+	for j := start; j <= end; j++ {
+		if re.MatchString(lines[j]) {
+			return true
+		}
+	}
+	return false
 }
 
 // splitLines splits content on "\n" and strips a trailing "\r" from each

@@ -210,6 +210,70 @@ func TestDetect_MultipleDirtyTriples_ProducesOneMatchPerTriple(t *testing.T) {
 	assertMatch(t, matches[1], 4)
 }
 
+func TestDetect_BuildSealedHardcodedAliveOutcome(t *testing.T) {
+	dirty := []byte(`defmodule AshPPlan.Standing.Chain do
+  @doc """
+  O(n) batch build of a receipt ledger: one pending + one outcome per pair.
+  """
+  def build_sealed(pairs, id, standing, subject) when is_list(pairs) do
+    if standing in @standings do
+      {rev, parent} =
+        Enum.reduce(pairs, {[], @genesis}, fn {eid, task}, {rev, parent} ->
+          p = entry(parent, "p:" <> eid, @pending, @neutral, subject, task, false, "")
+          o = entry(p.hash, "o:" <> eid, @outcome, "ALIVE", subject, task, false, p.hash)
+          {[o, p | rev], o.hash}
+        end)
+
+      seal_entry = entry(parent, id, @outcome, standing, subject, "seal", true, "")
+      {:ok, Enum.reverse([seal_entry | rev])}
+    else
+      {:error, :bad_phase_or_standing}
+    end
+  end
+end
+`)
+	d := detector{}
+	matches := d.Detect("lib/ash_pplan/standing/chain.ex", dirty)
+	if len(matches) != 1 {
+		t.Fatalf("Detect(dirty chain.ex) returned %d matches, want 1; got=%+v", len(matches), matches)
+	}
+	assertMatch(t, matches[0], 10)
+	if matches[0].Severity != llmcheat.SeverityHigh {
+		t.Errorf("Severity = %q, want %q", matches[0].Severity, llmcheat.SeverityHigh)
+	}
+
+	clean := []byte(`defmodule AshPPlan.Standing.Chain do
+  @doc """
+  O(n) batch build of a receipt ledger: one pending + one outcome per pair.
+  """
+  def build_sealed(pairs, id, standing, subject) when is_list(pairs) do
+    if standing in @standings do
+      {rev, parent} =
+        Enum.reduce(pairs, {[], @genesis}, fn {eid, task, pair_standing}, {rev, parent} ->
+          p = entry(parent, "p:" <> eid, @pending, @neutral, subject, task, false, "")
+          o = entry(p.hash, "o:" <> eid, @outcome, pair_standing, subject, task, false, p.hash)
+          {[o, p | rev], o.hash}
+        end)
+
+      seal_entry = entry(parent, id, @outcome, standing, subject, "seal", true, "")
+      {:ok, Enum.reverse([seal_entry | rev])}
+    else
+      {:error, :bad_phase_or_standing}
+    end
+  end
+end
+`)
+	if got := d.Detect("lib/ash_pplan/standing/chain.ex", clean); len(got) != 0 {
+		t.Fatalf("Detect(clean chain.ex) returned %d matches, want 0; got=%+v", len(got), got)
+	}
+
+	// Test files calling build_sealed with "ALIVE" must not be flagged.
+	testExs := []byte(`{:ok, batched} = Chain.build_sealed(pairs, "seal", "ALIVE", subject)`)
+	if got := d.Detect("test/standing_test.exs", testExs); len(got) != 0 {
+		t.Fatalf("Detect(standing_test.exs) returned %d matches, want 0; got=%+v", len(got), got)
+	}
+}
+
 func TestID_And_Category(t *testing.T) {
 	d := detector{}
 	if got := d.ID(); got != "ttl-claim-triple-without-receipt" {

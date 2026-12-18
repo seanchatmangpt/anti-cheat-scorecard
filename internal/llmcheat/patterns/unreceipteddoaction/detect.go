@@ -57,6 +57,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -147,8 +148,19 @@ func (detector) Category() string { return patternCategory }
 // contains a mutating/network call but no receipt/ledger/evidence call.
 // This pattern names no file-type restriction, so it runs on any text
 // content it is given.
+var (
+	workflowJobHeaderRe = regexp.MustCompile(`^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$`)
+	workflowRunLineRe   = regexp.MustCompile(`(?i)\b(cargo\s+publish|gh\s+release\s+create|gh\s+release\s+upload)\b`)
+	workflowDryRunRe    = regexp.MustCompile(`(?i)--dry-run\b`)
+	workflowClobberRe   = regexp.MustCompile(`(?i)--clobber\b`)
+	workflowReceiptRe   = regexp.MustCompile(`(?i)(?:\breceipt\b|\bledger\b|\bocel\b|\baudit[_-]?log\b|\battest(?:ation)?\b|\bprovenance\b|\bsha512sum\b|upload-artifact)`)
+)
+
 func (detector) Detect(path string, content []byte) []llmcheat.Match {
 	lines := splitLines(content)
+	if isWorkflowPath(path) {
+		return detectWorkflowDoActions(path, lines)
+	}
 
 	var matches []llmcheat.Match
 
@@ -197,6 +209,107 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 	}
 
 	return matches
+}
+
+func isWorkflowPath(path string) bool {
+	slashed := "/" + filepath.ToSlash(path)
+	ext := strings.ToLower(filepath.Ext(path))
+	return strings.Contains(slashed, "/.github/workflows/") && (ext == ".yml" || ext == ".yaml")
+}
+
+func detectWorkflowDoActions(path string, lines []string) []llmcheat.Match {
+	var matches []llmcheat.Match
+	inJobs := false
+	for i := 0; i < len(lines); i++ {
+		raw := lines[i]
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "jobs:" {
+			inJobs = true
+			continue
+		}
+		if !inJobs {
+			continue
+		}
+		if trimmed != "" && !strings.HasPrefix(trimmed, "#") &&
+			len(raw)-len(strings.TrimLeft(raw, " ")) == 0 {
+			inJobs = false
+			continue
+		}
+		jm := workflowJobHeaderRe.FindStringSubmatch(raw)
+		if jm == nil {
+			continue
+		}
+		jobName := jm[1]
+		jobEnd := i
+		for j := i + 1; j < len(lines); j++ {
+			t := strings.TrimSpace(lines[j])
+			if t == "" || strings.HasPrefix(t, "#") {
+				jobEnd = j
+				continue
+			}
+			indent := len(lines[j]) - len(strings.TrimLeft(lines[j], " "))
+			if indent <= 2 {
+				break
+			}
+			jobEnd = j
+		}
+
+		hasReceipt := false
+		type hit struct {
+			line uint
+			cmd  string
+		}
+		var hits []hit
+		for j := i + 1; j <= jobEnd; j++ {
+			code := stripYAMLComment(lines[j])
+			if strings.TrimSpace(code) == "" {
+				continue
+			}
+			if workflowReceiptRe.MatchString(code) {
+				hasReceipt = true
+			}
+			if m := workflowRunLineRe.FindStringSubmatch(code); m != nil {
+				if strings.EqualFold(strings.Join(strings.Fields(m[1]), " "), "cargo publish") &&
+					workflowDryRunRe.MatchString(code) {
+					continue
+				}
+				cmd := strings.Join(strings.Fields(m[1]), " ")
+				if workflowClobberRe.MatchString(code) ||
+					(j+1 <= jobEnd && workflowClobberRe.MatchString(stripYAMLComment(lines[j+1]))) {
+					cmd += " --clobber"
+				}
+				hits = append(hits, hit{line: uint(j + 1), cmd: cmd})
+			}
+		}
+		if !hasReceipt {
+			for _, h := range hits {
+				matches = append(matches, llmcheat.Match{
+					PatternID: patternID,
+					Category:  "governed-execution-integrity",
+					Path:      path,
+					Line:      h.line,
+					Message: fmt.Sprintf(
+						"workflow job %q runs %q without emitting a receipt/digest/attestation/upload-artifact step in the same job",
+						jobName, h.cmd,
+					),
+					Severity: llmcheat.SeverityHigh,
+				})
+			}
+		}
+		i = jobEnd
+	}
+	return matches
+}
+
+func stripYAMLComment(line string) string {
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "#") {
+		return ""
+	}
+	if idx := strings.Index(line, " #"); idx >= 0 {
+		return line[:idx]
+	}
+	return line
 }
 
 // matchForFunction applies the pattern's core rule to one already-extracted

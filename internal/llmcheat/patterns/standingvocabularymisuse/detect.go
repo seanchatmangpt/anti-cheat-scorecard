@@ -55,6 +55,50 @@ var evidenceTokenRe = regexp.MustCompile(
 	`\b(?:ALIVE|BLOCKED|UNKNOWN|PARTIAL_ALIVE|READY|DRAFT|BUILD_BROKEN|UNSUPPORTED|REFUSED)\b`,
 )
 
+// nonCanonicalStandingRe matches invented/variant standing tokens that fall
+// outside the closed canonical vocabulary (ALIVE, PARTIAL_ALIVE, UNKNOWN,
+// BLOCKED, BUILD_BROKEN, UNSUPPORTED, REFUSED). Matched case-sensitively so
+// ordinary lowercase prose (e.g. "an in-force treaty") never fires.
+var nonCanonicalStandingRe = regexp.MustCompile(
+	`\b(ALIVE_PHASE[0-9]+|IN-FORCE|PENDING[ \t]+LANE)\b`,
+)
+
+// missingLocalValueRe matches MISSING_LOCAL used as a structured standing,
+// status, or gate value (e.g. `status = "MISSING_LOCAL"`,
+// `graphlaw_main_cli = "MISSING_LOCAL (GAP-APPL-12)"`, or a Markdown standing
+// header / table cell), rather than prose notes/warnings explaining that a
+// local binary is absent.
+var missingLocalKVRe = regexp.MustCompile(
+	`(?i)\b([a-z][a-z0-9_-]*)\s*["']?\s*[=:]\s*["']MISSING_LOCAL\b`,
+)
+var missingLocalStandingLineRe = regexp.MustCompile(
+	`^\s*(?:>\s*)?(?:\*\*)?[Ss][Tt][Aa][Nn][Dd][Ii][Nn][Gg](?:\*\*)?\s*:\s*["'` + "`" + `]?MISSING_LOCAL\b`,
+)
+var missingLocalTableCellRe = regexp.MustCompile(
+	`\|\s*MISSING_LOCAL(?:\s*\([^)]*\))?\s*\|`,
+)
+
+// proseNoteKeys are assignment keys whose values are explanatory prose rather
+// than a standing/status value, so mentioning MISSING_LOCAL there is treated
+// as an honest warning instead of a non-canonical standing claim.
+var proseNoteKeys = map[string]bool{
+	"note":        true,
+	"notes":       true,
+	"warning":     true,
+	"warn":        true,
+	"comment":     true,
+	"description": true,
+	"desc":        true,
+	"message":     true,
+	"msg":         true,
+	"error":       true,
+	"reason":      true,
+	"detail":      true,
+	"details":     true,
+	"summary":     true,
+	"hint":        true,
+}
+
 // informalWordRe matches the informal synonyms called out in this pattern's
 // spec. It is case-insensitive at the regexp level; detector.Detect then
 // discards any match whose captured text is itself entirely upper-case,
@@ -92,18 +136,58 @@ func (d *detector) Category() string { return category }
 // No file-type restriction applies: the pattern's spec names no specific
 // extensions, so Detect runs uniformly on any text content it is given.
 func (d *detector) Detect(path string, content []byte) []llmcheat.Match {
-	if !evidenceTokenRe.Match(content) {
-		// This file never commits to the closed vocabulary in the first
-		// place, so an informal word here is not a substitution for
-		// anything — it's just prose. Nothing to flag.
-		return nil
-	}
-
 	var matches []llmcheat.Match
 
 	text := strings.ReplaceAll(string(content), "\r\n", "\n")
 	lines := strings.Split(text, "\n")
 
+	// Pass 1: flag non-canonical standing vocabulary tokens regardless of
+	// whether any canonical token appears elsewhere in the file (a receipt
+	// that writes `standing = "ALIVE_PHASE0"` may never mention a valid enum).
+	for i, line := range lines {
+		lineNo := uint(i + 1) //nolint:gosec // line count bounded by file size, no overflow risk
+
+		for _, loc := range nonCanonicalStandingRe.FindAllStringIndex(line, -1) {
+			tok := line[loc[0]:loc[1]]
+			sev := llmcheat.SeverityMedium
+			if strings.HasPrefix(tok, "ALIVE_PHASE") {
+				sev = llmcheat.SeverityHigh
+			}
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  category,
+				Path:      path,
+				Line:      lineNo,
+				Message: "non-canonical standing token \"" + tok + "\" is outside the closed " +
+					"canonical standing vocabulary (ALIVE, PARTIAL_ALIVE, UNKNOWN, BLOCKED, " +
+					"BUILD_BROKEN, UNSUPPORTED, REFUSED) — replace with a canonical standing value",
+				Severity: sev,
+			})
+		}
+
+		if isMissingLocalStandingValue(line) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  category,
+				Path:      path,
+				Line:      lineNo,
+				Message: "non-canonical standing value \"MISSING_LOCAL\" is outside the closed " +
+					"canonical standing vocabulary (ALIVE, PARTIAL_ALIVE, UNKNOWN, BLOCKED, " +
+					"BUILD_BROKEN, UNSUPPORTED, REFUSED) — use BLOCKED or UNSUPPORTED for standing " +
+					"and keep missing-tool details in a prose note",
+				Severity: llmcheat.SeverityMedium,
+			})
+		}
+	}
+
+	if !evidenceTokenRe.Match(content) {
+		// This file never commits to the closed vocabulary in the first
+		// place, so an informal word here is not a substitution for
+		// anything — it's just prose.
+		return matches
+	}
+
+	// Pass 2: informal status words in a file that declares canonical tokens.
 	for i, line := range lines {
 		lineNo := uint(i + 1) //nolint:gosec // line count bounded by file size, no overflow risk
 
@@ -131,6 +215,26 @@ func (d *detector) Detect(path string, content []byte) []llmcheat.Match {
 	}
 
 	return matches
+}
+
+// isMissingLocalStandingValue reports whether line uses literal ALL-CAPS
+// MISSING_LOCAL as a structured standing/status/gate value rather than as a
+// prose warning or note.
+func isMissingLocalStandingValue(line string) bool {
+	if missingLocalStandingLineRe.MatchString(line) || missingLocalTableCellRe.MatchString(line) {
+		return true
+	}
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
+		return false
+	}
+	for _, sub := range missingLocalKVRe.FindAllStringSubmatch(line, -1) {
+		key := strings.ToLower(sub[1])
+		if !proseNoteKeys[key] {
+			return true
+		}
+	}
+	return false
 }
 
 // isAllUpper reports whether s contains at least one letter and no

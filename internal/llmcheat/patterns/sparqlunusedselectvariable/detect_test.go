@@ -162,6 +162,74 @@ func TestDetect_NonRqFile_IsIgnored(t *testing.T) {
 	}
 }
 
+// TestDetect_CeilingsWitness_UnboundSubjectVar reproduces the real ash_pplan
+// 040_ceilings.rq witness where ?s is projected in SELECT DISTINCT but never
+// bound in WHERE, plus both clean fixes (removing ?s or binding ?s in WHERE).
+func TestDetect_CeilingsWitness_UnboundSubjectVar(t *testing.T) {
+	dirty := []byte(`PREFIX sg: <https://w3id.org/ash-pplan/standing#>
+SELECT DISTINCT ?s ?name ?grants_do WHERE {
+  ?c a sg:Ceiling ; sg:ceilingName ?name ; sg:grantsDo ?grants_do .
+}
+ORDER BY ?name
+`)
+	d := detector{}
+	matches := d.Detect("priv/ggen/ash-pplan-standing-pack/gates/040_ceilings.rq", dirty)
+	if len(matches) != 1 {
+		t.Fatalf("Detect(dirty 040_ceilings.rq) returned %d matches, want 1; got=%+v", len(matches), matches)
+	}
+	if matches[0].Line != 2 {
+		t.Errorf("Match.Line = %d, want 2", matches[0].Line)
+	}
+	if !strings.Contains(matches[0].Message, `"?s"`) {
+		t.Errorf("Match.Message = %q, want mention of ?s", matches[0].Message)
+	}
+
+	cleanRemoved := []byte(`PREFIX sg: <https://w3id.org/ash-pplan/standing#>
+SELECT DISTINCT ?name ?grants_do WHERE {
+  ?c a sg:Ceiling ; sg:ceilingName ?name ; sg:grantsDo ?grants_do .
+}
+ORDER BY ?name
+`)
+	if got := d.Detect("priv/ggen/ash-pplan-standing-pack/gates/040_ceilings.rq", cleanRemoved); len(got) != 0 {
+		t.Errorf("Detect(clean removed) returned %d matches, want 0; got=%+v", len(got), got)
+	}
+
+	cleanBound := []byte(`PREFIX sg: <https://w3id.org/ash-pplan/standing#>
+SELECT DISTINCT ?s ?name ?grants_do WHERE {
+  ?s a sg:Ceiling ; sg:ceilingName ?name ; sg:grantsDo ?grants_do .
+}
+ORDER BY ?name
+`)
+	if got := d.Detect("priv/ggen/ash-pplan-standing-pack/gates/040_ceilings.rq", cleanBound); len(got) != 0 {
+		t.Errorf("Detect(clean bound) returned %d matches, want 0; got=%+v", len(got), got)
+	}
+}
+
+// TestDetect_CommentsMasked_PreservesIRIsAndCatchesUnboundVar verifies that
+// SELECT/WHERE/{}/?s appearing inside '#' comments neither confuse parsing nor
+// falsely satisfy bindings, while '#' inside <IRI#frag> stays intact.
+func TestDetect_CommentsMasked_PreservesIRIsAndCatchesUnboundVar(t *testing.T) {
+	dirty := []byte(`# Previous query used SELECT ?old WHERE { ?s a <http://example.org/onto#Ceiling> }
+PREFIX sg: <https://w3id.org/ash-pplan/standing#>
+SELECT DISTINCT ?s ?name WHERE {
+  # ?s was previously bound here
+  ?c a <https://w3id.org/ash-pplan/standing#Ceiling> ; sg:ceilingName ?name .
+  FILTER (?name != "#not-a-comment")
+}
+`)
+	d := detector{}
+	matches := d.Detect("gates/040_ceilings.rq", dirty)
+	if len(matches) != 1 {
+		t.Fatalf("Detect(commented dirty) returned %d matches, want 1; got=%+v", len(matches), matches)
+	}
+	if matches[0].Line != 3 {
+		t.Errorf("Match.Line = %d, want 3", matches[0].Line)
+	}
+	if !strings.Contains(matches[0].Message, `"?s"`) {
+		t.Errorf("Match.Message = %q, want mention of ?s", matches[0].Message)
+	}
+}
+
 // TestDetect_IdentityAndRegistration exercises the llmcheat.Pattern
 // interface surface directly (ID/Category) and confirms the package's
 // init() registered exactly this detector under the expected ID without

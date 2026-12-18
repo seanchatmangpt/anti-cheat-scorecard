@@ -74,6 +74,7 @@ package misleadingfunctionnamevsbody
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -113,8 +114,8 @@ func init() {
 var headerPatterns = []*regexp.Regexp{
 	// Python / Ruby: def name(...):
 	regexp.MustCompile(`(?m)^[ \t]*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(`),
-	// Rust: fn name(...) -> T {
-	regexp.MustCompile(`(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]*"\s+)?fn\s+([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\(`),
+	// Rust: [pub] [const] [async] [unsafe] [extern "..."] fn name(...) -> T {
+	regexp.MustCompile(`(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]*"\s+)?fn\s+([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\(`),
 	// Go / Swift: func name(...) or func (recv Type) name(...)
 	regexp.MustCompile(`(?m)^[ \t]*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\(`),
 	// Kotlin: [modifiers] fun name(...)
@@ -148,8 +149,68 @@ var (
 	bareRelRe = regexp.MustCompile(`[^<>=!\-](?:<|>)[^<>=\-]`)
 )
 
+// hashAlgo describes a cryptographic hash algorithm that can appear in a
+// function/field name and its implementation body.
+type hashAlgo struct {
+	name   string
+	nameRe *regexp.Regexp
+	bodyRe *regexp.Regexp
+}
+
+// hashAlgos lists distinct hash algorithms checked for name-vs-body mismatches
+// (e.g. a function or field named `blake3_hex`/`receipt_blake3` whose body
+// calls `Sha512`/`sha512_32`/`Sha256` without mentioning `blake3`).
+var hashAlgos = []hashAlgo{
+	{
+		name:   "blake3",
+		nameRe: regexp.MustCompile(`(?i)blake[-_]?3(?:[^0-9]|$)`),
+		bodyRe: regexp.MustCompile(`(?i)blake[-_]?3(?:[^0-9]|$)`),
+	},
+	{
+		name:   "blake2b",
+		nameRe: regexp.MustCompile(`(?i)blake[-_]?2b`),
+		bodyRe: regexp.MustCompile(`(?i)blake[-_]?2b`),
+	},
+	{
+		name:   "blake2s",
+		nameRe: regexp.MustCompile(`(?i)blake[-_]?2s`),
+		bodyRe: regexp.MustCompile(`(?i)blake[-_]?2s`),
+	},
+	{
+		name:   "sha512",
+		nameRe: regexp.MustCompile(`(?i)sha[-_]?512(?:[^0-9]|$)`),
+		bodyRe: regexp.MustCompile(`(?i)sha[-_]?512(?:[^0-9]|$)`),
+	},
+	{
+		name:   "sha384",
+		nameRe: regexp.MustCompile(`(?i)sha[-_]?384(?:[^0-9]|$)`),
+		bodyRe: regexp.MustCompile(`(?i)sha[-_]?384(?:[^0-9]|$)`),
+	},
+	{
+		name:   "sha256",
+		nameRe: regexp.MustCompile(`(?i)sha[-_]?256(?:[^0-9]|$)`),
+		bodyRe: regexp.MustCompile(`(?i)sha[-_]?256(?:[^0-9]|$)`),
+	},
+	{
+		name:   "sha1",
+		nameRe: regexp.MustCompile(`(?i)(?:^|[^a-z])sha[-_]?1(?:[^0-9]|$)`),
+		bodyRe: regexp.MustCompile(`(?i)(?:^|[^a-z])sha[-_]?1(?:[^0-9]|$)`),
+	},
+	{
+		name:   "md5",
+		nameRe: regexp.MustCompile(`(?i)(?:^|[^a-z])md[-_]?5(?:[^0-9]|$)`),
+		bodyRe: regexp.MustCompile(`(?i)(?:^|[^a-z])md[-_]?5(?:[^0-9]|$)`),
+	},
+}
+
+// fieldHashAssignRe catches single-line field/binding assignments such as
+// `receipt_blake3: sha512_32(&bytes),` or `let payload_blake3 = Sha512::digest(x);`.
+var fieldHashAssignRe = regexp.MustCompile(`^[ \t]*(?:(?:let|const|var)\s+(?:mut\s+)?)?([A-Za-z_]\w*)\s*(?::=|[:=])\s*(.+)$`)
+
 // Detect scans one file's content for functions named like decision-makers
-// whose real body never actually branches or compares anything.
+// whose real body never actually branches or compares anything, and for
+// functions/fields whose name claims one hash algorithm while the body/value
+// computes a different one.
 func (detector) Detect(path string, content []byte) []llmcheat.Match {
 	src := normalizeNewlines(string(content))
 	if strings.TrimSpace(src) == "" {
@@ -165,22 +226,21 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 	}
 
 	var matches []llmcheat.Match
+	matchedLines := make(map[int]bool)
+	isRust := strings.EqualFold(filepath.Ext(path), ".rs")
 
 	for _, h := range findHeaders(src) {
-		if !namePrefixRe.MatchString(h.name) {
-			continue
-		}
 		if h.parenOpen < 0 || h.parenOpen >= len(src) || src[h.parenOpen] != '(' {
 			continue
 		}
 
-		parenClose, ok := matchParen(src, h.parenOpen)
+		parenClose, ok := matchParen(src, h.parenOpen, isRust)
 		if !ok {
 			continue
 		}
 		afterParen := parenClose + 1
 
-		isBrace, bodyMarker, ok := findBodyStart(src, afterParen)
+		isBrace, bodyMarker, ok := findBodyStart(src, afterParen, isRust)
 		if !ok {
 			// No balanced '{' and no Python-style trailing ':' found — a
 			// bare declaration/prototype (or a call statement) with no
@@ -192,7 +252,7 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		headerLineIdx := lineIndexForOffset(lineStarts, h.start)
 
 		if isBrace {
-			bodyClose, ok := findMatchingBrace(src, bodyMarker)
+			bodyClose, ok := findMatchingBrace(src, bodyMarker, isRust)
 			if !ok {
 				continue
 			}
@@ -210,6 +270,26 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 			continue
 		}
 
+		if claimed, others, mismatch := findHashAlgoMismatch(h.name, stripComments(bodyText, isBrace)); mismatch {
+			matchedLines[headerLineIdx] = true
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  category,
+				Path:      path,
+				Line:      uint(headerLineIdx + 1),
+				Message: fmt.Sprintf(
+					"function %q names hash algorithm %s, but its body uses %s without %s",
+					h.name, claimed, strings.Join(others, "/"), claimed,
+				),
+				Severity: llmcheat.SeverityHigh,
+			})
+			continue
+		}
+
+		if !namePrefixRe.MatchString(h.name) {
+			continue
+		}
+
 		if conditionalRe.MatchString(bodyText) || ternaryRe.MatchString(bodyText) {
 			continue
 		}
@@ -217,6 +297,7 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 			continue
 		}
 
+		matchedLines[headerLineIdx] = true
 		matches = append(matches, llmcheat.Match{
 			PatternID: patternID,
 			Category:  category,
@@ -231,7 +312,122 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		})
 	}
 
+	isPython := strings.HasSuffix(path, ".py")
+	for i, line := range lines {
+		if matchedLines[i] {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") {
+			continue
+		}
+		m := fieldHashAssignRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		lhs, rhs := m[1], m[2]
+		if strings.HasPrefix(rhs, "=") {
+			// Equality comparison (e.g. `foo == bar`), not an assignment.
+			continue
+		}
+		rhsCode := stripComments(rhs, !isPython)
+		if claimed, others, mismatch := findHashAlgoMismatch(lhs, rhsCode); mismatch {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  category,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message: fmt.Sprintf(
+					"field/binding %q names hash algorithm %s, but its value uses %s without %s",
+					lhs, claimed, strings.Join(others, "/"), claimed,
+				),
+				Severity: llmcheat.SeverityHigh,
+			})
+		}
+	}
+
 	return matches
+}
+
+// findHashAlgoMismatch returns (claimed, others, true) when name references
+// exactly one known hash algorithm and bodyCode references one or more
+// different hash algorithms without referencing the claimed one.
+func findHashAlgoMismatch(name, bodyCode string) (string, []string, bool) {
+	var claimedIdx = -1
+	for i, algo := range hashAlgos {
+		if algo.nameRe.MatchString(name) {
+			if claimedIdx != -1 {
+				// Name mentions multiple algorithms (e.g. a converter like
+				// sha256_to_blake3); skip to avoid false positives.
+				return "", nil, false
+			}
+			claimedIdx = i
+		}
+	}
+	if claimedIdx == -1 {
+		return "", nil, false
+	}
+
+	claimed := hashAlgos[claimedIdx]
+	if claimed.bodyRe.MatchString(bodyCode) {
+		return "", nil, false
+	}
+
+	var others []string
+	for i, algo := range hashAlgos {
+		if i == claimedIdx {
+			continue
+		}
+		if algo.bodyRe.MatchString(bodyCode) {
+			others = append(others, algo.name)
+		}
+	}
+	if len(others) == 0 {
+		return "", nil, false
+	}
+	return claimed.name, others, true
+}
+
+// stripComments removes line and block comments from src while preserving
+// string/char/backtick literals. When isBrace is true, // and /* */ comments
+// are stripped; otherwise Python-style # comments are stripped.
+func stripComments(src string, isBrace bool) string {
+	var sb strings.Builder
+	sb.Grow(len(src))
+	i := 0
+	for i < len(src) {
+		c := src[i]
+		if c == '"' || c == '\'' || c == '`' {
+			end := skipStringLiteral(src, i)
+			sb.WriteString(src[i:end])
+			i = end
+			continue
+		}
+		if isBrace {
+			if c == '/' && i+1 < len(src) && src[i+1] == '/' {
+				for i < len(src) && src[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			if c == '/' && i+1 < len(src) && src[i+1] == '*' {
+				i += 2
+				for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+					i++
+				}
+				i += 2
+				continue
+			}
+		} else if c == '#' {
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		sb.WriteByte(c)
+		i++
+	}
+	return sb.String()
 }
 
 // headerMatch is one recognized function-definition header.
@@ -289,7 +485,7 @@ func findHeaders(src string) []headerMatch {
 // src[openIdx], skipping over any characters inside string/char/backtick
 // literals so a paren-like character inside a default-value string doesn't
 // throw off the depth count.
-func matchParen(src string, openIdx int) (closeIdx int, ok bool) {
+func matchParen(src string, openIdx int, isRust bool) (closeIdx int, ok bool) {
 	depth := 0
 	i := openIdx
 	for i < len(src) {
@@ -303,12 +499,27 @@ func matchParen(src string, openIdx int) (closeIdx int, ok bool) {
 				return i, true
 			}
 		case '"', '\'', '`':
-			i = skipStringLiteral(src, i)
+			i = skipQuote(src, i, isRust)
 			continue
 		}
 		i++
 	}
 	return 0, false
+}
+
+// skipQuote skips string/char/backtick literals while avoiding treating Rust
+// lifetime tokens (`'a`, `'static`) as unclosed single-quoted strings.
+func skipQuote(src string, i int, isRust bool) int {
+	if isRust && src[i] == '\'' {
+		if i+1 < len(src) && src[i+1] == '\\' {
+			return skipStringLiteral(src, i)
+		}
+		if i+2 < len(src) && src[i+2] == '\'' {
+			return i + 3
+		}
+		return i + 1
+	}
+	return skipStringLiteral(src, i)
 }
 
 // skipStringLiteral returns the offset just past the string/char literal
@@ -337,23 +548,28 @@ func skipStringLiteral(src string, start int) int {
 // no '{' found first (Python-style body — isBrace=false, marker = offset
 // of the newline ending that header line). A ';' encountered before either
 // means a bare declaration/prototype with no body at all: ok=false.
-func findBodyStart(src string, afterParen int) (isBrace bool, marker int, ok bool) {
+func findBodyStart(src string, afterParen int, isRust bool) (isBrace bool, marker int, ok bool) {
 	limit := afterParen + maxTerminatorScan
 	if limit > len(src) {
 		limit = len(src)
 	}
 
 	lastNewline := afterParen - 1
+	bracketDepth := 0
 	i := afterParen
 	for i < limit {
 		c := src[i]
 		switch {
+		case c == '[':
+			bracketDepth++
+		case c == ']' && bracketDepth > 0:
+			bracketDepth--
 		case c == '{':
 			return true, i, true
-		case c == ';':
+		case c == ';' && bracketDepth == 0:
 			return false, 0, false
 		case c == '"' || c == '\'' || c == '`':
-			i = skipStringLiteral(src, i)
+			i = skipQuote(src, i, isRust)
 			continue
 		case c == '/' && i+1 < len(src) && src[i+1] == '/':
 			for i < len(src) && src[i] != '\n' {
@@ -397,7 +613,7 @@ func stripLineComment(s string) string {
 // findMatchingBrace returns the offset of the '}' that balances the '{' at
 // src[openIdx], skipping string/char/backtick literals and // and /* */
 // comments so a brace-like character inside either doesn't throw off depth.
-func findMatchingBrace(src string, openIdx int) (closeIdx int, ok bool) {
+func findMatchingBrace(src string, openIdx int, isRust bool) (closeIdx int, ok bool) {
 	depth := 0
 	i := openIdx
 	for i < len(src) {
@@ -411,7 +627,7 @@ func findMatchingBrace(src string, openIdx int) (closeIdx int, ok bool) {
 				return i, true
 			}
 		case c == '"' || c == '\'' || c == '`':
-			i = skipStringLiteral(src, i)
+			i = skipQuote(src, i, isRust)
 			continue
 		case c == '/' && i+1 < len(src) && src[i+1] == '/':
 			for i < len(src) && src[i] != '\n' {

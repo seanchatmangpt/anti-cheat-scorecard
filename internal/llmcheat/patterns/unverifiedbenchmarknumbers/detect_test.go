@@ -201,3 +201,92 @@ func TestDetect_IDAndCategory(t *testing.T) {
 		t.Errorf("Category() = %q, want %q", got, want)
 	}
 }
+
+// TestDetect_StaleHistoricalHeadingContradiction catches the real graphlaw
+// benches/reports/*.md lie where a report preamble says figures are historical
+// / not re-run while a heading claims "Measured results (this tree, this run)".
+func TestDetect_StaleHistoricalHeadingContradiction(t *testing.T) {
+	dirty := []byte(`# sub50ms_statutory_courts
+
+As of 2026-11-09: **the timing figures below are from the 2026-10-26 run and were
+not re-run in this pass.**
+
+## Measured results (this tree, this run)
+
+| Gate | p50 | p99 |
+|------|-----|-----|
+| art12 fold_params_anchored | 125 ns | 208 ns |
+`)
+	d := detector{}
+	matches := d.Detect("benches/reports/sub50ms_statutory_courts.md", dirty)
+	if len(matches) < 1 {
+		t.Fatalf("expected >= 1 match for contradictory stale heading, got %d: %+v", len(matches), matches)
+	}
+	assertIDAndCategory(t, matches)
+	foundHeading := false
+	for _, m := range matches {
+		if m.Line == 6 && m.Severity == llmcheat.SeverityHigh {
+			foundHeading = true
+		}
+	}
+	if !foundHeading {
+		t.Errorf("expected SeverityHigh heading match on line 6, got %+v", matches)
+	}
+
+	// Clean: heading explicitly labels the snapshot as historical / not re-run.
+	clean := []byte(`# sub50ms_statutory_courts
+
+As of 2026-12-18: **the timing figures below are historical (from the 2026-10-26
+run) and were not re-run in this pass.**
+
+## Historical measured results (2026-10-26 run; NOT re-run as of 2026-12-18)
+| Gate | p50 | p99 |
+|------|-----|-----|
+| art12 fold_params_anchored | 125 ns | 208 ns |
+`)
+	if got := d.Detect("benches/reports/sub50ms_statutory_courts.md", clean); len(got) != 0 {
+		t.Fatalf("expected 0 matches for honestly labeled historical heading, got %+v", got)
+	}
+}
+
+// TestDetect_UnverifiedThisRunHeading catches a markdown heading claiming
+// "this tree, this run" timings with no receipt, benchmark command, or commit
+// SHA cited anywhere in the section, and accepts one that cites a command/receipt.
+func TestDetect_UnverifiedThisRunHeading(t *testing.T) {
+	dirty := []byte(`# capability_surface
+
+## Measured results (this tree, this run)
+
+| Op | p50 | p95 |
+|----|-----|-----|
+| verify | 1.2 ms | 2.4 ms |
+`)
+	d := detector{}
+	matches := d.Detect("benches/reports/capability_surface.md", dirty)
+	if len(matches) < 1 {
+		t.Fatalf("expected >= 1 match for unverified this-run heading, got %d: %+v", len(matches), matches)
+	}
+	assertIDAndCategory(t, matches)
+	foundHeading := false
+	for _, m := range matches {
+		if m.Line == 3 && m.Severity == llmcheat.SeverityMedium {
+			foundHeading = true
+		}
+	}
+	if !foundHeading {
+		t.Errorf("expected SeverityMedium heading match on line 3, got %+v", matches)
+	}
+
+	clean := []byte(`# capability_surface
+
+## Measured results (this tree, this run)
+
+Command: ` + "`cargo bench --bench capability_surface`" + ` (receipt: ` + "`benches/reports/capability_surface.json`" + `)
+| Op | p50 | p95 |
+|----|-----|-----|
+| verify | 1.2 ms | 2.4 ms |
+`)
+	if got := d.Detect("benches/reports/capability_surface.md", clean); len(got) != 0 {
+		t.Fatalf("expected 0 matches for receipt-backed this-run heading, got %+v", got)
+	}
+}

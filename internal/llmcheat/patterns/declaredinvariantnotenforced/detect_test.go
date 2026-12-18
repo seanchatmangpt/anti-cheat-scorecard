@@ -219,3 +219,141 @@ func TestPattern_IDAndCategory(t *testing.T) {
 		t.Errorf("Category() = %q, want %q", got, patternCategory)
 	}
 }
+
+// --- ash_pplan witnesses: verify_roundtrip, verify_powl_ocel_roundtrip, verify_ocel2_blocks ---
+
+func TestDetect_VerifyRoundtripMissingTransitions_PositiveAndNegative(t *testing.T) {
+	d := detector{}
+
+	dirty := `defmodule AshPPlan.Airbus.Transpiler do
+  def verify_roundtrip!(%FOND{} = domain, initial, mode) do
+    {:ok, reconstructed} = FOND.new(%{}, [])
+    if MapSet.equal?(domain.states, reconstructed.states) and
+         MapSet.equal?(domain.goals, reconstructed.goals) do
+      :ok
+    else
+      raise "Roundtrip verification failed"
+    end
+  end
+end
+`
+	matches := d.Detect("lib/ash_pplan/airbus/transpiler.ex", []byte(dirty))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 match for verify_roundtrip! omitting transitions, got %d: %+v", len(matches), matches)
+	}
+	if matches[0].Line != 2 || matches[0].Severity != llmcheat.SeverityHigh {
+		t.Errorf("unexpected match: %+v", matches[0])
+	}
+
+	clean := `defmodule AshPPlan.Airbus.Transpiler do
+  def verify_roundtrip!(%FOND{} = domain, initial, mode) do
+    {:ok, reconstructed} = FOND.new(%{}, [])
+    if MapSet.equal?(domain.states, reconstructed.states) and
+         MapSet.equal?(domain.goals, reconstructed.goals) and
+         domain.transitions == reconstructed.transitions do
+      :ok
+    else
+      raise "Roundtrip verification failed"
+    end
+  end
+end
+`
+	if got := d.Detect("lib/ash_pplan/airbus/transpiler.ex", []byte(clean)); len(got) != 0 {
+		t.Fatalf("expected 0 matches when transitions are compared, got %+v", got)
+	}
+}
+
+func TestDetect_VerifyPowlOcelRoundtrip_PositiveAndNegative(t *testing.T) {
+	d := detector{}
+
+	dirty := `defmodule AshPPlan.ProcessEvidence.Ex4PM do
+  def verify_powl_ocel_roundtrip(root, events) do
+    first_seen =
+      Enum.reduce(events, %{}, fn {ev, idx}, acc ->
+        Map.put_new(acc, ev.activity, idx)
+      end)
+    if a.operator == :activity and b.operator == :activity do
+      Map.get(first_seen, a.id)
+    end
+  end
+end
+`
+	matches := d.Detect("lib/ash_pplan/process_evidence/ex4pm.ex", []byte(dirty))
+	if len(matches) != 2 {
+		t.Fatalf("expected 2 matches (Map.put_new + activity-only check), got %d: %+v", len(matches), matches)
+	}
+
+	clean := `defmodule AshPPlan.ProcessEvidence.Ex4PM do
+  def verify_powl_ocel_roundtrip(root, events) do
+    by_id = Enum.group_by(events, &elem(&1, 0), &elem(&1, 1))
+    Enum.all?(collect_powl_order_edges(root), fn {p, s} ->
+      Map.get(by_id, p, []) != [] or Map.get(by_id, s, []) == []
+    end)
+  end
+end
+`
+	if got := d.Detect("lib/ash_pplan/process_evidence/ex4pm.ex", []byte(clean)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for group_by + full composite recursion, got %+v", got)
+	}
+}
+
+func TestDetect_ValidateVerifyFailOpenNilOpts_PositiveAndNegative(t *testing.T) {
+	d := detector{}
+
+	dirtyTuple := `defmodule AshPPlan.CgapBridge do
+  defp verify_ocel2_blocks(receipts, opts) do
+    case {Keyword.get(opts, :blocks), Keyword.get(opts, :hash_fun)} do
+      {nil, _} ->
+        :ok
+      {blocks, hash_fun} when is_list(blocks) ->
+        verify_all(receipts, blocks, hash_fun)
+    end
+  end
+end
+`
+	matches := d.Detect("lib/ash_pplan/cgap_bridge.ex", []byte(dirtyTuple))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 match for {nil, _} -> :ok fail-open, got %d: %+v", len(matches), matches)
+	}
+	if matches[0].Line != 4 || matches[0].Severity != llmcheat.SeverityHigh {
+		t.Errorf("unexpected match: %+v", matches[0])
+	}
+
+	dirtyBareNil := `defmodule AshPPlan.CgapBridge do
+  def validate_p28_full(att, opts) do
+    case Keyword.get(opts, :instrument) do
+      nil -> :ok
+      doc -> verify_header(att, doc)
+    end
+  end
+end
+`
+	if got := d.Detect("lib/ash_pplan/cgap_bridge.ex", []byte(dirtyBareNil)); len(got) != 1 {
+		t.Fatalf("expected 1 match for unguarded nil -> :ok from Keyword.get(opts, ...), got %d: %+v", len(got), got)
+	}
+
+	cleanFailClosed := `defmodule AshPPlan.CgapBridge do
+  defp verify_ocel2_blocks(receipts, opts) do
+    case {Keyword.get(opts, :blocks), Keyword.get(opts, :hash_fun)} do
+      {nil, _} ->
+        {:error, :spoliation}
+      {blocks, hash_fun} when is_list(blocks) ->
+        verify_all(receipts, blocks, hash_fun)
+    end
+  end
+
+  defp verify_p28_parent_receipt(att, opts) do
+    is_root? = att.flags == 1
+    case Keyword.get(opts, :expected_upstream_receipt) do
+      nil when is_root? ->
+        :ok
+      _ ->
+        {:error, :spoliation}
+    end
+  end
+end
+`
+	if got := d.Detect("lib/ash_pplan/cgap_bridge.ex", []byte(cleanFailClosed)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for fail-closed / root-guarded nil handling, got %+v", got)
+	}
+}

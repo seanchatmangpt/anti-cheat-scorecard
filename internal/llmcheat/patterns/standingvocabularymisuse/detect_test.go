@@ -185,6 +185,109 @@ func TestPattern_SatisfiesLLMCheatInterface(t *testing.T) {
 	}
 }
 
+func TestDetect_NonCanonicalStandingTokens_ProducesMatches(t *testing.T) {
+	tests := []struct {
+		name     string
+		path     string
+		content  string
+		wantTok  string
+		wantLine uint
+		wantSev  llmcheat.Severity
+	}{
+		{
+			name:     "ALIVE_PHASE0 in TOML receipt",
+			path:     "receipts/wave_v26_12_18_B_seal.toml",
+			content:  "[receipt]\nwave = \"v26.12.18-B\"\nstanding = \"ALIVE_PHASE0\"\n",
+			wantTok:  "ALIVE_PHASE0",
+			wantLine: 3,
+			wantSev:  llmcheat.SeverityHigh,
+		},
+		{
+			name:     "IN-FORCE standing header in markdown",
+			path:     "docs/PACKAGE-BOUNDARY.md",
+			content:  "# Package Boundary\n\n> Standing: IN-FORCE (2026-11-07 operator decision).\n",
+			wantTok:  "IN-FORCE",
+			wantLine: 3,
+			wantSev:  llmcheat.SeverityMedium,
+		},
+		{
+			name:     "PENDING LANE in markdown table",
+			path:     "docs/PACKAGE-BOUNDARY.md",
+			content:  "| Feature | Owner | Status |\n| Tactical COP console | separate | PENDING LANE (ships separately) |\n",
+			wantTok:  "PENDING LANE",
+			wantLine: 2,
+			wantSev:  llmcheat.SeverityMedium,
+		},
+		{
+			name:     "MISSING_LOCAL as standing status value",
+			path:     "receipts/wave_W0_seal.toml",
+			content:  "[ifr_honest_limit]\ngraphlaw_main_cli_present = false\nstatus = \"MISSING_LOCAL\"\n",
+			wantTok:  "MISSING_LOCAL",
+			wantLine: 3,
+			wantSev:  llmcheat.SeverityMedium,
+		},
+		{
+			name:     "MISSING_LOCAL as gate value",
+			path:     "receipts/release_v26_12_18_phase0.toml",
+			content:  "[held_and_quarantined]\ngraphlaw_main_cli = \"MISSING_LOCAL (GAP-APPL-12)\"\n",
+			wantTok:  "MISSING_LOCAL",
+			wantLine: 2,
+			wantSev:  llmcheat.SeverityMedium,
+		},
+		{
+			name:     "MISSING_LOCAL in markdown table cell",
+			path:     "STATUS.md",
+			content:  "| graphlaw CLI | MISSING_LOCAL |\n",
+			wantTok:  "MISSING_LOCAL",
+			wantLine: 1,
+			wantSev:  llmcheat.SeverityMedium,
+		},
+	}
+
+	d := &detector{}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := d.Detect(tc.path, []byte(tc.content))
+			if len(got) != 1 {
+				t.Fatalf("Detect() returned %d matches, want 1: %+v", len(got), got)
+			}
+			if got[0].Line != tc.wantLine {
+				t.Errorf("Line = %d, want %d", got[0].Line, tc.wantLine)
+			}
+			if got[0].Severity != tc.wantSev {
+				t.Errorf("Severity = %q, want %q", got[0].Severity, tc.wantSev)
+			}
+			if !containsFold(got[0].Message, tc.wantTok) {
+				t.Errorf("Message %q does not mention %q", got[0].Message, tc.wantTok)
+			}
+		})
+	}
+}
+
+func TestDetect_CanonicalStandingAndMissingLocalProseWarning_ProducesZeroMatches(t *testing.T) {
+	const canonical = `[receipt]
+a = "ALIVE"
+b = "PARTIAL_ALIVE"
+c = "UNKNOWN"
+d = "BLOCKED"
+e = "BUILD_BROKEN"
+f = "UNSUPPORTED"
+g = "REFUSED"
+`
+	const proseNotes = `# Notes
+An in-force policy applies here.
+# warning: MISSING_LOCAL means the optional CLI binary is absent locally.
+note = "MISSING_LOCAL (report BLOCKED in standing)"
+`
+	d := &detector{}
+	if got := d.Detect("receipts/canonical.toml", []byte(canonical)); len(got) != 0 {
+		t.Fatalf("canonical standing returned %d matches, want 0: %+v", len(got), got)
+	}
+	if got := d.Detect("receipts/notes.toml", []byte(proseNotes)); len(got) != 0 {
+		t.Fatalf("MISSING_LOCAL prose warning returned %d matches, want 0: %+v", len(got), got)
+	}
+}
+
 // containsFold reports whether s contains substr, ASCII-case-insensitively.
 // Small local helper kept dependency-free rather than pulling in strings
 // twice for one case-fold check.

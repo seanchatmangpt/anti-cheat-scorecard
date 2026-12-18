@@ -79,10 +79,21 @@ func init() {
 	llmcheat.Register(detector{})
 }
 
-// Detect scans a .ttl file's content for status/standing predicates whose
-// subject is a blank node. Non-.ttl files and empty content are ignored.
+// Detect scans .ttl files for status/standing predicates on blank nodes,
+// .sql files for unescaped `LIKE '_:%'` blank-node checks (where '_' is a
+// wildcard in SQLite), and .rs/.py files for `@`-line skips preceding blank-node checks.
 func (detector) Detect(path string, content []byte) []llmcheat.Match {
-	if !isTurtlePath(path) || len(content) == 0 {
+	if len(content) == 0 {
+		return nil
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".ttl":
+		// continue below
+	case ".sql":
+		return detectSQLBlankNodeLikeWildcard(path, content)
+	case ".rs", ".py":
+		return detectPrefixLineSkipBypass(path, content)
+	default:
 		return nil
 	}
 
@@ -137,6 +148,143 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		}
 	}
 
+	return matches
+}
+
+var (
+	sqlLikeBlankNodeRe = regexp.MustCompile(`(?i)\bLIKE\s+'_:[^']*'`)
+	sqlEscapeClauseRe  = regexp.MustCompile(`(?i)\bESCAPE\s+'[^']+'`)
+	prefixSkipRe       = regexp.MustCompile(`(?:\bstarts_with\s*\(\s*'@'\s*\)|\bstartswith\s*\(\s*["']@["']\s*\))`)
+	splitStmtRe        = regexp.MustCompile(`(?:\.split(?:_terminator)?\s*\(\s*['"]\.['"]\s*\))`)
+	bnodeProbeRe       = regexp.MustCompile(`(?:contains\s*\(\s*"_:"\s*\)|contains\s*\(\s*'_:'\s*\)|"_:"\s+in\b|'_:'\s+in\b)`)
+)
+
+func detectSQLBlankNodeLikeWildcard(path string, content []byte) []llmcheat.Match {
+	masked := maskSQLComments(content)
+	locs := sqlLikeBlankNodeRe.FindAllIndex(masked, -1)
+	if len(locs) == 0 {
+		return nil
+	}
+	var matches []llmcheat.Match
+	for _, loc := range locs {
+		tailEnd := loc[1] + 24
+		if tailEnd > len(masked) {
+			tailEnd = len(masked)
+		}
+		if sqlEscapeClauseRe.Match(masked[loc[1]:tailEnd]) {
+			continue
+		}
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      lineForOffset(content, loc[0]),
+			Message: fmt.Sprintf(
+				"SQL blank-node check uses unescaped %q — in SQLite LIKE, '_' matches any single character; use SUBSTR(col, 1, 2) = '_:' (or add an ESCAPE clause)",
+				string(content[loc[0]:loc[1]]),
+			),
+			Severity: llmcheat.SeverityHigh,
+		})
+	}
+	return matches
+}
+
+func maskSQLComments(content []byte) []byte {
+	out := append([]byte(nil), content...)
+	n := len(out)
+	for i := 0; i < n; {
+		switch {
+		case out[i] == '-' && i+1 < n && out[i+1] == '-':
+			for i < n && out[i] != '\n' {
+				out[i] = ' '
+				i++
+			}
+		case out[i] == '/' && i+1 < n && out[i+1] == '*':
+			maskByte(out, i)
+			maskByte(out, i+1)
+			i += 2
+			for i < n {
+				if out[i] == '*' && i+1 < n && out[i+1] == '/' {
+					maskByte(out, i)
+					maskByte(out, i+1)
+					i += 2
+					break
+				}
+				maskByte(out, i)
+				i++
+			}
+		case out[i] == '\'':
+			i++
+			for i < n {
+				if out[i] == '\'' {
+					if i+1 < n && out[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+		default:
+			i++
+		}
+	}
+	return out
+}
+
+func detectPrefixLineSkipBypass(path string, content []byte) []llmcheat.Match {
+	lines := strings.Split(string(content), "\n")
+	ext := strings.ToLower(filepath.Ext(path))
+	var matches []llmcheat.Match
+
+	for i, raw := range lines {
+		line := strings.TrimSpace(strings.TrimRight(raw, "\r"))
+		if line == "" || (ext == ".rs" && strings.HasPrefix(line, "//")) || (ext == ".py" && strings.HasPrefix(line, "#")) {
+			continue
+		}
+		if !prefixSkipRe.MatchString(line) {
+			continue
+		}
+		winStart := i - 8
+		if winStart < 0 {
+			winStart = 0
+		}
+		alreadySplit := false
+		for k := winStart; k <= i; k++ {
+			if splitStmtRe.MatchString(lines[k]) {
+				alreadySplit = true
+				break
+			}
+		}
+		if alreadySplit {
+			continue
+		}
+		winEnd := i + 4
+		if winEnd >= len(lines) {
+			winEnd = len(lines) - 1
+		}
+		hasBnodeCheck := false
+		for k := i; k <= winEnd; k++ {
+			if bnodeProbeRe.MatchString(lines[k]) {
+				hasBnodeCheck = true
+				break
+			}
+		}
+		if !hasBnodeCheck {
+			continue
+		}
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      uint(i + 1),
+			Message: "RDF scanner skips lines starting with '@' before checking blank nodes ('_:') " +
+				"without splitting on statement-terminating '.' — a line like " +
+				"`@prefix ex: <...> . _:b0 <urn:a> <urn:b> .` bypasses blank-node rejection",
+			Severity: llmcheat.SeverityHigh,
+		})
+	}
 	return matches
 }
 

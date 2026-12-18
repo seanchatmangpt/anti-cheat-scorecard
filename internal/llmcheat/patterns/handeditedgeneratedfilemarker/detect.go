@@ -37,6 +37,8 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
@@ -79,6 +81,23 @@ var editorialMarkers = []string{
 	"// hand-edited",
 }
 
+// generatedBannerLineRe matches explicit GENERATED / GENERATED-PROVENANCE
+// header lines that belong on line 1 of a generated file.
+var generatedBannerLineRe = regexp.MustCompile(`(?i)^(?:#|\\\*|//)\s*GENERATED(?:-PROVENANCE)?\b(?:\s+by\b|:)`)
+
+// tlaModuleHeaderRe matches the mandatory line-1 MODULE header in TLA+ files.
+var tlaModuleHeaderRe = regexp.MustCompile(`^-{4,}\s*MODULE\s+\S+\s*-{4,}\s*$`)
+
+// stalePlaceholderRe matches placeholder/TODO prose left inside generated
+// files or generator templates (witnesses: gen_workflow_task.ex.eex:255
+// `"TODO: describe the goal"` and ash_pplan.gen.workflow.ex:219
+// `"Complete workflow #{name}"`).
+var stalePlaceholderRe = regexp.MustCompile(
+	`(?i)(?:"TODO:\s*(?:describe|fill\s+in|replace|update|add|implement)\b[^"]*"|` +
+		`\b(?:goal|description|summary|title)\s*=\s*[^\n]*(?:\|\||//|\?\?|\bor\b)\s*"Complete workflow(?:\s+#\{[^}]+\})?"|` +
+		`"(?:Complete workflow|Placeholder goal|Insert goal here|Describe the goal)")`,
+)
+
 // detector is the real, stateless implementation of llmcheat.Pattern for
 // this pattern. It holds no fields because Detect is a pure function of its
 // arguments: the type exists only to give the interface methods a receiver.
@@ -103,11 +122,49 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		return nil
 	}
 
-	if !hasGeneratedMarker(lines) {
-		return nil
+	var matches []llmcheat.Match
+
+	// Check 1: misplaced GENERATED / GENERATED-PROVENANCE banner past line 1
+	// in non-template, non-doc files (allowing a line-1 shebang or TLA+ MODULE
+	// header).
+	if lineNo := findMisplacedGeneratedBanner(path, lines); lineNo > 0 {
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  patternCategory,
+			Path:      path,
+			Line:      lineNo,
+			Message: fmt.Sprintf(
+				"generated banner appears on line %d instead of line 1 — possible template newline drift or hand-edit above the generated header: %s",
+				lineNo, strings.TrimSpace(lines[lineNo-1]),
+			),
+			Severity: llmcheat.SeverityMedium,
+		})
 	}
 
-	var matches []llmcheat.Match
+	// Check 2: stale placeholder prose inside generated files or .eex
+	// generator templates that emit a GENERATED header.
+	if isGeneratedOrGeneratorTemplate(path, lines) {
+		for i, line := range lines {
+			if m := stalePlaceholderRe.FindString(line); m != "" {
+				matches = append(matches, llmcheat.Match{
+					PatternID: patternID,
+					Category:  patternCategory,
+					Path:      path,
+					Line:      uint(i + 1),
+					Message: fmt.Sprintf(
+						"generated file/template contains stale placeholder prose %s — replace with real content or require the value explicitly: %s",
+						m, strings.TrimSpace(line),
+					),
+					Severity: llmcheat.SeverityMedium,
+				})
+			}
+		}
+	}
+
+	if !hasGeneratedMarker(lines) {
+		return matches
+	}
+
 	for i, line := range lines {
 		marker, found := findEditorialMarker(line)
 		if !found {
@@ -127,6 +184,55 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 	}
 
 	return matches
+}
+
+func isTemplateOrDocPath(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".eex", ".md", ".markdown", ".txt", ".rst":
+		return true
+	default:
+		return false
+	}
+}
+
+func findMisplacedGeneratedBanner(path string, lines []string) uint {
+	if isTemplateOrDocPath(path) || len(lines) < 2 {
+		return 0
+	}
+	first := strings.TrimSpace(lines[0])
+	// Banner already on line 1, or line-1 shebang (scripts) / mandatory TLA+
+	// MODULE header that legitimately pushes the generated banner to line 2.
+	if generatedBannerLineRe.MatchString(first) || strings.HasPrefix(first, "#!") || tlaModuleHeaderRe.MatchString(first) {
+		return 0
+	}
+	limit := 10
+	if len(lines) < limit {
+		limit = len(lines)
+	}
+	for i := 1; i < limit; i++ {
+		if generatedBannerLineRe.MatchString(lines[i]) {
+			return uint(i + 1)
+		}
+	}
+	return 0
+}
+
+func isGeneratedOrGeneratorTemplate(path string, lines []string) bool {
+	if hasGeneratedMarker(lines) {
+		return true
+	}
+	limit := maxHeaderLines
+	if strings.ToLower(filepath.Ext(path)) == ".eex" {
+		limit = len(lines)
+	} else if len(lines) < limit {
+		limit = len(lines)
+	}
+	for i := 0; i < limit; i++ {
+		if generatedBannerLineRe.MatchString(lines[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 // splitLines splits content into its constituent lines using a real

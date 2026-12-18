@@ -254,3 +254,151 @@ func TestPattern_IDAndCategory(t *testing.T) {
 		t.Errorf("Category() = %q, want %q", got, patternCategory)
 	}
 }
+
+func TestDetect_ElixirAuthorityWitnesses(t *testing.T) {
+	tests := []struct {
+		name      string
+		path      string
+		src       string
+		wantCount int
+	}{
+		{
+			name: "dirty: hardcoded @actor and inline actor role s3/s3_star in Reactor",
+			path: "lib/ash_pplan/vsm/reactors/homeostatic_cycle.ex",
+			src: `defmodule HomeostaticCycle do
+  use Reactor
+  @actor %{role: :s3}
+  def actor, do: @actor
+
+  defmodule Audit do
+    use Reactor.Step
+    def run(args, _ctx, _opts) do
+      Ash.create(SporadicAudit, args, actor: %{role: :s3_star, ceiling: :construct})
+    end
+  end
+end
+`,
+			wantCount: 2,
+		},
+		{
+			name: "clean: actor passed through from caller/context in Reactor",
+			path: "lib/ash_pplan/vsm/reactors/homeostatic_cycle.ex",
+			src: `defmodule HomeostaticCycle do
+  use Reactor
+  defmodule Audit do
+    use Reactor.Step
+    def run(args, %{actor: actor}, _opts) do
+      Ash.create(SporadicAudit, args, actor: actor)
+    end
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "dirty: caller-forged shared internal context read bypass",
+			path: "lib/ash_pplan/vsm/algedonic_interrupt.ex",
+			src: `defmodule InternalRead do
+  def match?(_actor, %{subject: %{context: ctx}}, _opts),
+    do: get_in(ctx, [:shared, :t0_turnstile_internal]) == true
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "dirty: caller-forged context shared internal set",
+			path: "lib/caller.ex",
+			src: `def read_bypass(res) do
+  Ash.read(res, context: %{shared: %{t0_turnstile_internal: true}})
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "clean: policy check verifies actor attribute without forged shared flag",
+			path: "lib/ash_pplan/vsm/algedonic_interrupt.ex",
+			src: `defmodule AlgedonicInterrupt do
+  policies do
+    policy action_type(:read) do
+      authorize_if actor_attribute_equals(:role, :s5)
+    end
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "dirty: authority gate accepts any non-nil policy (false or empty string)",
+			path: "lib/ash_pplan/runtime_contract/authority_gate.ex",
+			src: `defmodule AshPPlan.RuntimeContract.AuthorityGate do
+  @allowed_action "CONSTRUCT"
+  def authorize(%{action: @allowed_action, policy: policy}) when not is_nil(policy), do: :ok
+  def authorize(_), do: {:error, {:refused, :authority, :missing_action}}
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "clean: authority gate validates non-empty policy map",
+			path: "lib/ash_pplan/runtime_contract/authority_gate.ex",
+			src: `defmodule AshPPlan.RuntimeContract.AuthorityGate do
+  @allowed_action "CONSTRUCT"
+  def authorize(%{action: @allowed_action, policy: policy}) when is_map(policy) and map_size(policy) > 0, do: :ok
+  def authorize(_), do: {:error, {:refused, :authority, :missing_action}}
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "dirty: stacktrace caller check guarding HMAC signing oracle",
+			path: "lib/ash_pplan/vsm/algedonic_interrupt/mint.ex",
+			src: `defmodule Mint do
+  def seal_for_admit(attrs) when is_map(attrs) do
+    {:current_stacktrace, frames} = Process.info(self(), :current_stacktrace)
+    if caller == AlgedonicInterrupt, do: {:ok, mac(attrs)}, else: {:error, :unauthorized_caller}
+  end
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "clean: stacktrace used for crash diagnostics without auth/signing context",
+			path: "lib/diagnostics.ex",
+			src: `defmodule Diagnostics do
+  def dump_trace do
+    {:current_stacktrace, frames} = Process.info(self(), :current_stacktrace)
+    Logger.debug(Exception.format_stacktrace(frames))
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "clean: test file .exs with privileged actor fixture is skipped",
+			path: "test/vsm/homeostatic_cycle_test.exs",
+			src: `defmodule HomeostaticCycleTest do
+  use ExUnit.Case
+  test "runs" do
+    Ash.create(SporadicAudit, %{}, actor: %{role: :s3_star})
+  end
+end
+`,
+			wantCount: 0,
+		},
+	}
+
+	d := detector{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			matches := d.Detect(tt.path, []byte(tt.src))
+			if len(matches) != tt.wantCount {
+				t.Fatalf("Detect(%s) = %d matches, want %d; matches=%+v", tt.path, len(matches), tt.wantCount, matches)
+			}
+			for _, m := range matches {
+				if m.PatternID != patternID || m.Category != patternCategory || m.Line == 0 {
+					t.Errorf("unexpected match metadata: %+v", m)
+				}
+			}
+		})
+	}
+}

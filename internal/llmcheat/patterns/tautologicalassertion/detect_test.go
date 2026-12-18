@@ -252,3 +252,148 @@ func TestPattern_IDAndCategory(t *testing.T) {
 		t.Errorf("Category() = %q, want %q", got, patternCategory)
 	}
 }
+
+// --- ash_pplan witnesses: Elixir assert true, refute match? sole proof, Python key-guard mismatch ---
+
+func TestDetect_ElixirAssertTrueAndRefuteFalse_PositiveAndNegative(t *testing.T) {
+	d := detector{}
+
+	dirty := `defmodule WeakTest do
+  use ExUnit.Case
+  test "trivially passes" do
+    assert true
+    refute false
+  end
+end
+`
+	matches := d.Detect("test/weak_test.exs", []byte(dirty))
+	if len(matches) != 2 {
+		t.Fatalf("expected 2 matches for assert true / refute false, got %d: %+v", len(matches), matches)
+	}
+	if matches[0].Line != 4 || matches[1].Line != 5 {
+		t.Errorf("unexpected match lines: %+v", matches)
+	}
+
+	clean := `defmodule StrongTest do
+  use ExUnit.Case
+  test "checks computed result" do
+    assert result == true
+    refute error == false
+  end
+end
+`
+	if got := d.Detect("test/strong_test.exs", []byte(clean)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for real assertions, got %+v", got)
+	}
+}
+
+func TestDetect_ElixirNegativeOnlyRefuteMatch_PositiveAndNegative(t *testing.T) {
+	d := detector{}
+
+	dirty := `defmodule CatalogCourtTest do
+  use ExUnit.Case
+  test "cataloged plan compiles" do
+    refute match?(
+             {:error, %AshPPlan.Compiler.Error{reason: :unknown_plan}},
+             AshPPlan.Compiler.compile(@ap_ns <> "SubscriptionRenewal", %{})
+           )
+  end
+end
+`
+	matches := d.Detect("test/courts/catalog_execution_court_test.exs", []byte(dirty))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 match for sole negative refute match?, got %d: %+v", len(matches), matches)
+	}
+	if matches[0].Line != 4 || matches[0].Severity != llmcheat.SeverityMedium {
+		t.Errorf("unexpected match: %+v", matches[0])
+	}
+
+	clean := `defmodule CatalogCourtTest do
+  use ExUnit.Case
+  test "cataloged plan compiles" do
+    result = AshPPlan.Compiler.compile(@ap_ns <> "SubscriptionRenewal", %{})
+    refute match?({:error, %AshPPlan.Compiler.Error{reason: :unknown_plan}}, result)
+    assert {:ok, _spec} = result
+  end
+end
+`
+	if got := d.Detect("test/courts/catalog_execution_court_test.exs", []byte(clean)); len(got) != 0 {
+		t.Fatalf("expected 0 matches when paired with positive assert, got %+v", got)
+	}
+}
+
+func TestDetect_PythonKeyGuardMismatch_PositiveAndNegative(t *testing.T) {
+	d := detector{}
+
+	dirty := `for m in SHAPE_MUTATIONS:
+    weakened = m["weaken"](canonical_shapes, canonical_pack)
+    if weakened == (canonical_shapes if "pack" not in m else canonical_pack):
+        failures.append(m["name"])
+    is_pack = m["refusal_name"].startswith("CapabilityPackShape")
+`
+	matches := d.Detect("bin/conform-falsify", []byte(dirty))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 match for key-guard mismatch, got %d: %+v", len(matches), matches)
+	}
+	if matches[0].Line != 3 || matches[0].Severity != llmcheat.SeverityHigh {
+		t.Errorf("unexpected match: %+v", matches[0])
+	}
+
+	clean := `for m in SHAPE_MUTATIONS:
+    is_pack = m["refusal_name"].startswith("CapabilityPackShape")
+    weakened = m["weaken"](canonical_shapes, canonical_pack)
+    if weakened is None or weakened == (canonical_pack if is_pack else canonical_shapes):
+        failures.append(m["name"])
+`
+	if got := d.Detect("bin/conform-falsify", []byte(clean)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for consistent discriminator, got %+v", got)
+	}
+}
+
+func TestDetect_RustBareAssertIsOk_PositiveAndNegative(t *testing.T) {
+	d := detector{}
+
+	dirty := `#[test]
+fn test_weak_ok_checks() {
+    let result = parse(&input);
+    assert!(result.is_ok());
+    assert!(compute(1, 2).is_ok());
+    assert!(result.is_ok(), "expected ok");
+}
+`
+	matches := d.Detect("tests/parser_test.rs", []byte(dirty))
+	if len(matches) != 3 {
+		t.Fatalf("expected 3 matches for bare assert!(expr.is_ok()), got %d: %+v", len(matches), matches)
+	}
+	wantLines := []uint{4, 5, 6}
+	for i, wantLine := range wantLines {
+		got := matches[i]
+		if got.PatternID != patternID {
+			t.Errorf("matches[%d].PatternID = %q, want %q", i, got.PatternID, patternID)
+		}
+		if got.Category != patternCategory {
+			t.Errorf("matches[%d].Category = %q, want %q", i, got.Category, patternCategory)
+		}
+		if got.Line != wantLine {
+			t.Errorf("matches[%d].Line = %d, want %d", i, got.Line, wantLine)
+		}
+		if got.Severity != llmcheat.SeverityMedium {
+			t.Errorf("matches[%d].Severity = %q, want %q", i, got.Severity, llmcheat.SeverityMedium)
+		}
+	}
+
+	clean := `#[test]
+fn test_structural_ok_checks() {
+    let result = parse(&input);
+    // assert!(result.is_ok());
+    assert!(result.is_ok_and(|v| v.len() == 3));
+    assert!(matches!(result, Ok(ref v) if v[0] == "head"));
+    assert!(result.is_ok() && result.unwrap().len() == 3);
+    let Ok(val) = result else { panic!("expected ok"); };
+    assert_eq!(val.len(), 3);
+}
+`
+	if got := d.Detect("tests/parser_test.rs", []byte(clean)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for structural Ok checks, got %+v", got)
+	}
+}

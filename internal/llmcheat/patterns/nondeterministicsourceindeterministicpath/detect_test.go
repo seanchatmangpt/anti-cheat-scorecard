@@ -259,6 +259,362 @@ fn real_digest(data: &[u8]) -> String {
 	}
 }
 
+func TestDetect_ElixirTermToBinaryWithoutDeterministic_FlagsAllWitnesses(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+		src  string
+		line uint
+	}{
+		{
+			name: "fond strict_sort capture",
+			path: "lib/ash_pplan/fond.ex",
+			src: `defmodule AshPPlan.FOND do
+  def strict_sort(terms) do
+    terms
+    |> Enum.sort_by(&{&1, :erlang.term_to_binary(&1)})
+  end
+end
+`,
+			line: 4,
+		},
+		{
+			name: "cron lease receipt_digest",
+			path: "lib/ash_pplan/cron/lease.ex",
+			src: `defmodule AshPPlan.Cron.Lease do
+  defp receipt_digest(base) do
+    Digest.hex(Digest.hash(:erlang.term_to_binary(base)))
+  end
+end
+`,
+			line: 3,
+		},
+		{
+			name: "cron schedule canonical_digest",
+			path: "lib/ash_pplan/cron/schedule.ex",
+			src: `defmodule AshPPlan.Cron.Schedule do
+  defp canonical_digest(term) do
+    Digest.hex(Digest.hash(:erlang.term_to_binary(term)))
+  end
+end
+`,
+			line: 3,
+		},
+		{
+			name: "mint pipe zero-arg call",
+			path: "lib/ash_pplan/vsm/algedonic_interrupt/mint.ex",
+			src: `defmodule AshPPlan.VSM.AlgedonicInterrupt.Mint do
+  defp canonical(attrs) do
+    @fields
+    |> Enum.map(&{&1, Map.get(attrs, &1)})
+    |> :erlang.term_to_binary()
+  end
+end
+`,
+			line: 5,
+		},
+		{
+			name: "homeostatic_cycle hash",
+			path: "lib/ash_pplan/vsm/reactors/homeostatic_cycle.ex",
+			src: `defmodule AshPPlan.VSM.Reactors.HomeostaticCycle do
+  def hash(term),
+    do:
+      :crypto.hash(:sha512, :erlang.term_to_binary(term))
+      |> Base.encode16(case: :lower)
+end
+`,
+			line: 4,
+		},
+		{
+			name: "wal encode_frame bare",
+			path: "lib/ash_pplan/reactor/durable/store/wal.ex",
+			src: `defmodule AshPPlan.Reactor.Durable.Store.Wal do
+  defp encode_frame(term) do
+    payload = :erlang.term_to_binary(term)
+    len = byte_size(payload)
+    <<len::32, payload::binary>>
+  end
+end
+`,
+			line: 3,
+		},
+		{
+			name: "wal encode_frame options missing deterministic",
+			path: "lib/ash_pplan/reactor/durable/store/wal.ex",
+			src: `defmodule AshPPlan.Reactor.Durable.Store.Wal do
+  defp encode_frame(term) do
+    payload = :erlang.term_to_binary(term, [minor_version: 2])
+    payload
+  end
+end
+`,
+			line: 3,
+		},
+		{
+			name: "pipe options missing deterministic",
+			path: "lib/ash_pplan/mint.ex",
+			src: `defmodule Mint do
+  def encode(x) do
+    x |> :erlang.term_to_binary([:compressed])
+  end
+end
+`,
+			line: 3,
+		},
+	}
+
+	d := detector{}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			matches := d.Detect(tc.path, []byte(tc.src))
+			if len(matches) != 1 {
+				t.Fatalf("Detect(%s) = %d matches, want 1; matches=%+v", tc.path, len(matches), matches)
+			}
+			if matches[0].Line != tc.line {
+				t.Errorf("Match.Line = %d, want %d", matches[0].Line, tc.line)
+			}
+			if matches[0].PatternID != patternID {
+				t.Errorf("Match.PatternID = %q, want %q", matches[0].PatternID, patternID)
+			}
+			if matches[0].Severity != llmcheat.SeverityHigh {
+				t.Errorf("Match.Severity = %q, want %q", matches[0].Severity, llmcheat.SeverityHigh)
+			}
+		})
+	}
+}
+
+func TestDetect_ElixirTermToBinaryWithDeterministic_ProducesNoMatches(t *testing.T) {
+	const src = `defmodule Clean do
+  @doc """
+  Avoid bare :erlang.term_to_binary(term) without options.
+  """
+  def encode_all(term, opts) do
+    # Also ignore comments like :erlang.term_to_binary(term)
+    a = :erlang.term_to_binary(term, [:deterministic])
+    b = :erlang.term_to_binary(term, [:deterministic, minor_version: 2])
+    c = :erlang.term_to_binary(term, [:compressed, :deterministic])
+    d = term |> :erlang.term_to_binary([:deterministic])
+    e = Enum.sort_by([term], &{&1, :erlang.term_to_binary(&1, [:deterministic, minor_version: 2])})
+    f = :erlang.term_to_binary(term, opts)
+    g = term |> :erlang.term_to_binary(opts)
+    {a, b, c, d, e, f, g}
+  end
+end
+`
+	d := detector{}
+	if matches := d.Detect("lib/clean.ex", []byte(src)); len(matches) != 0 {
+		t.Fatalf("Detect() on clean Elixir fixture = %d matches, want 0; matches=%+v", len(matches), matches)
+	}
+	if matches := d.Detect("README.md", []byte(":erlang.term_to_binary(term)\n")); len(matches) != 0 {
+		t.Fatalf("Detect() on README.md = %d matches, want 0; matches=%+v", len(matches), matches)
+	}
+}
+
+func TestDetect_ElixirMapSetToListUnsorted_FlagsAndAllowsSorted(t *testing.T) {
+	const dirty = `defmodule AshPPlan.Airbus.Transpiler do
+  def to_oracle_fond(domain, initial, mode) do
+    goals = domain.goals |> MapSet.to_list() |> Enum.map(&to_string/1)
+    %{"goals" => goals, "initial" => to_string(initial), "mode" => to_string(mode)}
+  end
+
+  def to_pddl(domain) do
+    states =
+      domain.states
+      |> MapSet.to_list()
+      |> Enum.map(&to_string/1)
+    states
+  end
+end
+`
+	d := detector{}
+	got := d.Detect("lib/ash_pplan/airbus/transpiler.ex", []byte(dirty))
+	if len(got) != 2 {
+		t.Fatalf("Detect() on dirty transpiler.ex = %d matches, want 2; matches=%+v", len(got), got)
+	}
+	if got[0].Line != 3 || got[1].Line != 10 {
+		t.Errorf("got lines [%d, %d], want [3, 10]", got[0].Line, got[1].Line)
+	}
+
+	const clean = `defmodule AshPPlan.Airbus.Transpiler do
+  def to_oracle_fond(domain, initial, mode) do
+    goals = domain.goals |> MapSet.to_list() |> Enum.sort() |> Enum.map(&to_string/1)
+    states = Enum.sort(MapSet.to_list(domain.states))
+    more =
+      domain.goals
+      |> MapSet.to_list()
+      |> Enum.sort_by(&to_string/1)
+    %{"goals" => goals, "states" => states, "more" => more, "initial" => initial, "mode" => mode}
+  end
+end
+`
+	if matches := d.Detect("lib/ash_pplan/airbus/transpiler.ex", []byte(clean)); len(matches) != 0 {
+		t.Fatalf("Detect() on clean transpiler.ex = %d matches, want 0; matches=%+v", len(matches), matches)
+	}
+
+	const nonCanonical = `defmodule Helpers do
+  def list_items(set), do: MapSet.to_list(set)
+end
+`
+	if matches := d.Detect("lib/helpers.ex", []byte(nonCanonical)); len(matches) != 0 {
+		t.Fatalf("Detect() on non-canonical helper = %d matches, want 0; matches=%+v", len(matches), matches)
+	}
+}
+
+func TestDetect_ElixirShiftZoneSilentFallback_FlagsAndAllowsClean(t *testing.T) {
+	const dirty = `defmodule ProcessEvidenceXaas do
+  defp to_utc(%DateTime{} = dt) do
+    case DateTime.shift_zone(dt, "Etc/UTC") do
+      {:ok, utc} -> utc
+      {:error, _} -> dt
+    end
+  end
+end
+`
+	d := detector{}
+	got := d.Detect("lib/ash_pplan/process_evidence_xaas.ex", []byte(dirty))
+	if len(got) != 1 || got[0].Line != 3 {
+		t.Fatalf("Detect() on dirty shift_zone = %+v, want 1 match on line 3", got)
+	}
+
+	const dirtyOneLine = `defmodule X do
+  defp to_utc(dt), do: case DateTime.shift_zone(dt, "Etc/UTC") do {:ok, u} -> u; {:error, _} -> dt end
+end
+`
+	got = d.Detect("lib/x.ex", []byte(dirtyOneLine))
+	if len(got) != 1 || got[0].Line != 2 {
+		t.Fatalf("Detect() on one-line dirty shift_zone = %+v, want 1 match on line 2", got)
+	}
+
+	const clean = `defmodule ProcessEvidenceXaas do
+  defp to_utc(%DateTime{utc_offset: 0, std_offset: 0} = dt), do: dt
+
+  defp to_utc(%DateTime{} = dt) do
+    dt
+    |> DateTime.to_unix(:microsecond)
+    |> DateTime.from_unix!(:microsecond, "Etc/UTC")
+  end
+
+  defp shift_strict(%DateTime{} = dt) do
+    case DateTime.shift_zone(dt, "Etc/UTC") do
+      {:ok, utc} -> {:ok, utc}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+end
+`
+	if matches := d.Detect("lib/ash_pplan/process_evidence_xaas.ex", []byte(clean)); len(matches) != 0 {
+		t.Fatalf("Detect() on clean process_evidence_xaas.ex = %d matches, want 0; matches=%+v", len(matches), matches)
+	}
+}
+
+func TestDetect_ElixirDigestWithAmbientClock_FlagsAndAllowsStripped(t *testing.T) {
+	const dirty = `defmodule AshPPlan.Reactor.Durable.Unwind do
+  def build_compensation_receipt(kind_wire, comp_uri, refusal_code, meta) do
+    body = %{
+      receipt_kind: kind_wire,
+      compensates_receipt_uri: comp_uri,
+      triggering_refusal_code: to_string(refusal_code),
+      meta: meta
+    }
+
+    digest =
+      "ni:///sha-512;" <>
+        Base.url_encode64(
+          :crypto.hash(:sha512, :erlang.term_to_binary(body, [:deterministic])),
+          padding: false
+        )
+
+    {:ok, Map.put(body, :receipt_uri, digest)}
+  end
+
+  def unwind_segments(segments, refusal_code) do
+    at = AshPPlan.Reactor.Durable.Clock.now()
+
+    Enum.map(segments, fn seg ->
+      build_compensation_receipt(:compensated, seg.uri, refusal_code, %{
+        segment: seg.name,
+        unwound_at: at
+      })
+    end)
+  end
+end
+`
+	d := detector{}
+	got := d.Detect("lib/ash_pplan/reactor/durable/unwind.ex", []byte(dirty))
+	if len(got) != 1 || got[0].Line != 26 {
+		t.Fatalf("Detect() on dirty unwind.ex = %+v, want 1 match on line 26", got)
+	}
+
+	const dirtyUnusedStrip = `defmodule AshPPlan.Reactor.Durable.Unwind do
+  def build_compensation_receipt(kind_wire, meta) do
+    _stripped = %{meta: Map.delete(meta, :unwound_at)}
+    body = %{receipt_kind: kind_wire, meta: meta}
+    digest = :crypto.hash(:sha512, :erlang.term_to_binary(body, [:deterministic]))
+    {:ok, Map.put(body, :receipt_uri, digest)}
+  end
+
+  def unwind_segments(seg) do
+    at = Clock.now()
+    build_compensation_receipt(:compensated, %{segment: seg, unwound_at: at})
+  end
+end
+`
+	got = d.Detect("lib/ash_pplan/reactor/durable/unwind.ex", []byte(dirtyUnusedStrip))
+	if len(got) != 1 || got[0].Line != 11 {
+		t.Fatalf("Detect() on unused Map.delete unwind.ex = %+v, want 1 match on line 11", got)
+	}
+
+	const dirtyDirectClock = `defmodule D do
+  def receipt_digest(payload) do
+    body = %{payload: payload, unwound_at: Clock.now()}
+    :crypto.hash(:sha512, :erlang.term_to_binary(body, [:deterministic]))
+  end
+end
+`
+	got = d.Detect("lib/d.ex", []byte(dirtyDirectClock))
+	if len(got) != 1 || got[0].Line != 3 {
+		t.Fatalf("Detect() on direct Clock.now() in receipt_digest = %+v, want 1 match on line 3", got)
+	}
+
+	const clean = `defmodule AshPPlan.Reactor.Durable.Unwind do
+  def build_compensation_receipt(kind_wire, comp_uri, refusal_code, meta) do
+    hashed_body = %{
+      receipt_kind: kind_wire,
+      compensates_receipt_uri: comp_uri,
+      triggering_refusal_code: to_string(refusal_code),
+      append_only: true,
+      meta: Map.delete(meta, :unwound_at)
+    }
+
+    body = %{hashed_body | meta: meta}
+
+    digest =
+      "ni:///sha-512;" <>
+        Base.url_encode64(
+          :crypto.hash(:sha512, :erlang.term_to_binary(hashed_body, [:deterministic])),
+          padding: false
+        )
+
+    {:ok, Map.put(body, :receipt_uri, digest)}
+  end
+
+  def unwind_segments(segments, refusal_code) do
+    at = AshPPlan.Reactor.Durable.Clock.now()
+
+    Enum.map(segments, fn seg ->
+      build_compensation_receipt(:compensated, seg.uri, refusal_code, %{
+        segment: seg.name,
+        unwound_at: at
+      })
+    end)
+  end
+end
+`
+	if matches := d.Detect("lib/ash_pplan/reactor/durable/unwind.ex", []byte(clean)); len(matches) != 0 {
+		t.Fatalf("Detect() on clean unwind.ex = %d matches, want 0; matches=%+v", len(matches), matches)
+	}
+}
+
 func TestPattern_IDAndCategory(t *testing.T) {
 	d := detector{}
 

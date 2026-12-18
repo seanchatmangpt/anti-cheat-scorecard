@@ -57,6 +57,10 @@ func (d *detector) Category() string { return category }
 // ":localname" references elsewhere in the file.
 var prefixDeclRe = regexp.MustCompile(`^\s*@prefix\s+([A-Za-z_][\w.-]*)?:\s*<[^>]*>\s*\.`)
 
+// sparqlPrefixDeclRe matches a SPARQL "PREFIX name: <iri>" directive
+// (case-insensitive, no leading "@" and no trailing ".").
+var sparqlPrefixDeclRe = regexp.MustCompile(`(?i)^\s*PREFIX\s+([A-Za-z_][\w.-]*)?:\s*<[^>]*>`)
+
 // prefixDecl is one @prefix directive found in the file: its short name and
 // the 1-based line it was declared on.
 type prefixDecl struct {
@@ -64,18 +68,20 @@ type prefixDecl struct {
 	line uint
 }
 
-// Detect is a pure function: it gates on the .ttl extension, then makes two
-// passes over the file's lines. The first pass extracts every @prefix
-// declaration and builds a "body" of the remaining, comment-stripped
-// content (declaration lines contribute nothing to the body, since a
-// directive's own "name:" is not a use of that prefix). The second pass
-// checks, per declared name, whether "name:" followed by a non-whitespace
-// character ever appears in that body — if it never does, the prefix is
-// flagged as declared-but-unused at its declaration line.
+// Detect is a pure function: it gates on .ttl and .rq extensions, then makes
+// two passes over the file's lines. The first pass extracts every @prefix
+// (.ttl) or PREFIX (.rq) declaration and builds a "body" of the remaining,
+// comment-stripped content (declaration text contributes nothing to the body,
+// since a directive's own "name:" is not a use of that prefix). The second
+// pass checks, per declared name, whether "name:" followed by a
+// non-whitespace character ever appears in that body — if it never does, the
+// prefix is flagged as declared-but-unused at its declaration line.
 func (d *detector) Detect(path string, content []byte) []llmcheat.Match {
-	if !strings.EqualFold(filepath.Ext(path), ".ttl") {
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext != ".ttl" && ext != ".rq" {
 		return nil
 	}
+	isSPARQL := ext == ".rq"
 
 	lines := strings.Split(string(content), "\n")
 
@@ -87,12 +93,24 @@ func (d *detector) Detect(path string, content []byte) []llmcheat.Match {
 		lineNo := uint(i + 1) //nolint:gosec // i is bounded by len(lines), never near uint overflow
 
 		// Strip trailing "#" comments before matching or accumulating into
-		// the usage-scan body, so neither a commented-out @prefix directive
-		// nor a prefix name merely mentioned in prose inside a comment is
-		// mistaken for a real declaration or a real use.
+		// the usage-scan body, so neither a commented-out @prefix/PREFIX
+		// directive nor a prefix name merely mentioned in prose inside a
+		// comment is mistaken for a real declaration or a real use.
 		codeLine := stripLineComment(rawLine)
 
-		if m := prefixDeclRe.FindStringSubmatch(codeLine); m != nil {
+		if isSPARQL {
+			if m := sparqlPrefixDeclRe.FindStringSubmatchIndex(codeLine); m != nil {
+				name := ""
+				if m[2] >= 0 && m[3] >= 0 {
+					name = codeLine[m[2]:m[3]]
+				}
+				decls = append(decls, prefixDecl{name: name, line: lineNo})
+				// Preserve any query text on the same line after <iri>.
+				body.WriteString(codeLine[m[1]:])
+				body.WriteByte('\n')
+				continue
+			}
+		} else if m := prefixDeclRe.FindStringSubmatch(codeLine); m != nil {
 			decls = append(decls, prefixDecl{name: m[1], line: lineNo})
 			body.WriteByte('\n')
 			continue
@@ -145,7 +163,7 @@ func (d *detector) Detect(path string, content []byte) []llmcheat.Match {
 // empty name (the default/unnamed prefix, "@prefix : <iri> .") is checked
 // the same way: a bare ":x" reference counts as its use.
 func isPrefixUsed(name, body string) bool {
-	usageRe := regexp.MustCompile(`(?:^|[^A-Za-z0-9_])` + regexp.QuoteMeta(name) + `:[^\s]`)
+	usageRe := regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])` + regexp.QuoteMeta(name) + `:[^\s]`)
 	return usageRe.MatchString(body)
 }
 
@@ -165,8 +183,10 @@ func stripLineComment(line string) string {
 		case c == '\\' && (inSingle || inDouble) && i+1 < len(line):
 			i++ // skip the escaped character
 		case c == '<' && !inSingle && !inDouble:
-			inAngle = true
-		case c == '>' && !inSingle && !inDouble:
+			if i+1 < len(line) && line[i+1] != ' ' && line[i+1] != '\t' && line[i+1] != '=' {
+				inAngle = true
+			}
+		case (c == '>' || c == ' ' || c == '\t') && !inSingle && !inDouble && inAngle:
 			inAngle = false
 		case c == '\'' && !inDouble && !inAngle:
 			inSingle = !inSingle

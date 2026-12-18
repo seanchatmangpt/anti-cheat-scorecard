@@ -210,6 +210,79 @@ func TestClean_DefaultPrefixUsedViaBareLocalName(t *testing.T) {
 	}
 }
 
+func TestDirty_SPARQLUnusedPrefixes_AshPPlanWitnesses(t *testing.T) {
+	d := &detector{}
+
+	ladderSrc := `# This is the same law the sg: receipt gates enforce.
+PREFIX sg:  <https://w3id.org/ash-pplan/standing#>
+PREFIX stl: <http://seanchatmangpt.github.io/packs/standing-ladder#>
+SELECT ?subject ?missing_property WHERE {
+  ?claim a stl:StandingClaim ; stl:hasStanding ?curState .
+  FILTER (?curState < ?nextState) # sg:still-a-comment
+}
+`
+	matches := d.Detect("priv/ggen/ash-pplan-standing-pack/verify/080_ladder_no_skipped_states.unbound.rq", []byte(ladderSrc))
+	if len(matches) != 1 {
+		t.Fatalf("080_ladder returned %d matches, want 1; got=%+v", len(matches), matches)
+	}
+	if matches[0].Line != 2 {
+		t.Errorf("Line = %d, want 2 (PREFIX sg:)", matches[0].Line)
+	}
+
+	planStepsSrc := `PREFIX ap: <https://w3id.org/ash-pplan#>
+PREFIX p-plan: <http://purl.org/net/p-plan#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+# The R2 p-plan projection added 15 ap:task_* individuals.
+SELECT DISTINCT ?plan ?planLabel ?step WHERE {
+  ?step p-plan:isStepOfPlan ?plan .
+  OPTIONAL { ?plan rdfs:label ?planLabel }
+}
+`
+	matches = d.Detect("priv/ggen/ash-pplan-pack/gates/020_plan_steps.rq", []byte(planStepsSrc))
+	if len(matches) != 1 {
+		t.Fatalf("020_plan_steps returned %d matches, want 1; got=%+v", len(matches), matches)
+	}
+	if matches[0].Line != 1 {
+		t.Errorf("Line = %d, want 1 (PREFIX ap:)", matches[0].Line)
+	}
+
+	// Hyphenated p-plan: must NOT falsely satisfy an unused plan: prefix.
+	hyphenSrc := `PREFIX plan: <http://example.org/plan#>
+PREFIX p-plan: <http://purl.org/net/p-plan#>
+SELECT ?step WHERE { ?step p-plan:isStepOfPlan ?p . }
+`
+	matches = d.Detect("gates/hyphen.rq", []byte(hyphenSrc))
+	if len(matches) != 1 || matches[0].Line != 1 {
+		t.Fatalf("hyphenated prefix check returned %+v, want 1 match at line 1", matches)
+	}
+}
+
+func TestClean_SPARQLAllPrefixesUsed_AndDefaultPrefix(t *testing.T) {
+	d := &detector{}
+
+	clean := `PREFIX p-plan: <http://purl.org/net/p-plan#>
+prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX : <https://w3id.org/ash-pplan#>
+SELECT DISTINCT ?plan ?label WHERE {
+  ?step p-plan:isStepOfPlan ?plan ; a :Task .
+  ?plan rdfs:label ?label .
+}
+`
+	if got := d.Detect("gates/clean.rq", []byte(clean)); len(got) != 0 {
+		t.Fatalf("clean .rq returned %d matches, want 0; got=%+v", len(got), got)
+	}
+
+	// Unnamed default prefix in .rq must not panic when unused either.
+	unusedDefault := `PREFIX : <https://w3id.org/ash-pplan#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT ?x WHERE { ?x rdfs:label ?l . }
+`
+	matches := d.Detect("gates/default_unused.rq", []byte(unusedDefault))
+	if len(matches) != 1 || matches[0].Line != 1 {
+		t.Fatalf("unused default PREFIX in .rq returned %+v, want 1 match at line 1", matches)
+	}
+}
+
 // TestDirty_RegisteredInGlobalRegistry is a real, non-mocked integration
 // check: verify this package's init() actually registered a Pattern into
 // the shared llmcheat registry (not just that the local *detector value

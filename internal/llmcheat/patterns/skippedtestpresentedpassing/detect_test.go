@@ -415,3 +415,100 @@ func TestDirty_RegisteredInGlobalRegistry(t *testing.T) {
 		t.Fatal("skipped-test-presented-passing was not found in llmcheat.All() after package init()")
 	}
 }
+
+// --- ash_pplan witnesses: test_helper.exs no-exclusion contradiction, LOUD_SKIP, @tag :skip ---
+
+func TestDirtyAndClean_ElixirNoExclusionContradiction(t *testing.T) {
+	d := &detector{}
+
+	dirtyVar := `# Full suite runs with no exclusion.
+tier_exclude = [:demonstration_court, :hsm_hardware, :external_oracle]
+ExUnit.start(exclude: tier_exclude)
+`
+	matches := d.Detect("test/test_helper.exs", []byte(dirtyVar))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 match for no-exclusion claim with non-empty var exclude, got %d: %+v", len(matches), matches)
+	}
+	if matches[0].Line != 3 || matches[0].Severity != llmcheat.SeverityHigh {
+		t.Errorf("unexpected match: %+v", matches[0])
+	}
+
+	dirtyLit := `# Zero exclusions in CI.
+ExUnit.start(exclude: [:demonstration_court, :hsm_hardware])
+`
+	if got := d.Detect("test/test_helper.exs", []byte(dirtyLit)); len(got) != 1 {
+		t.Fatalf("expected 1 match for literal non-empty exclude, got %d: %+v", len(got), got)
+	}
+
+	cleanHonest := `# Excludes :demonstration_court, :hsm_hardware, and :external_oracle.
+tier_exclude = [:demonstration_court, :hsm_hardware, :external_oracle]
+ExUnit.start(exclude: tier_exclude)
+`
+	if got := d.Detect("test/test_helper.exs", []byte(cleanHonest)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for honest exclusion comment, got %+v", got)
+	}
+
+	cleanEmpty := `# No exclusions configured.
+ExUnit.start(exclude: [])
+`
+	if got := d.Detect("test/test_helper.exs", []byte(cleanEmpty)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for empty exclude list, got %+v", got)
+	}
+}
+
+func TestDirtyAndClean_LoudSkipReturningGreen(t *testing.T) {
+	d := &detector{}
+
+	dirtyNoFail := `test "hsm court" do
+  IO.puts(:stderr, "LOUD_SKIP: HSM absent")
+  :ok
+end
+`
+	matches := d.Detect("test/hsm_court_test.exs", []byte(dirtyNoFail))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 match for LOUD_SKIP returning :ok, got %d: %+v", len(matches), matches)
+	}
+	if matches[0].Line != 2 || matches[0].Severity != llmcheat.SeverityHigh {
+		t.Errorf("unexpected match: %+v", matches[0])
+	}
+
+	cleanStrict := `for reason <- loud_skips, do: IO.puts(:stderr, "LOUD_SKIP: " <> reason)
+
+if loud_skips != [] and System.get_env("ASH_PPLAN_LOUD_SKIP_STRICT") == "1" do
+  System.halt(3)
+end
+`
+	if got := d.Detect("test/test_helper.exs", []byte(cleanStrict)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for LOUD_SKIP paired with System.halt(3), got %+v", got)
+	}
+
+	dirtyPy := `def test_oracle():
+    print("LOUD_SKIP: oracle missing")
+    return True
+`
+	if got := d.Detect("tests/test_oracle.py", []byte(dirtyPy)); len(got) != 1 {
+		t.Fatalf("expected 1 match for Python LOUD_SKIP returning True, got %d: %+v", len(got), got)
+	}
+}
+
+func TestDirtyAndClean_ElixirBareTagSkip(t *testing.T) {
+	d := &detector{}
+
+	dirty := `  @tag :skip
+  test "external oracle" do
+    assert call_oracle() == :ok
+  end
+`
+	if got := d.Detect("test/oracle_test.exs", []byte(dirty)); len(got) != 1 {
+		t.Fatalf("expected 1 match for bare @tag :skip, got %d: %+v", len(got), got)
+	}
+
+	clean := `  @tag skip: "requires external TLC oracle, see issue #108"
+  test "external oracle" do
+    assert call_oracle() == :ok
+  end
+`
+	if got := d.Detect("test/oracle_test.exs", []byte(clean)); len(got) != 0 {
+		t.Fatalf("expected 0 matches for @tag skip: with reason, got %+v", got)
+	}
+}

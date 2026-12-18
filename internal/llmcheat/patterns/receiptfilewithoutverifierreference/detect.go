@@ -30,9 +30,11 @@
 package receiptfilewithoutverifierreference
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
@@ -56,6 +58,39 @@ var verifierKeys = []string{
 	"$schema",
 }
 
+// bindingKeys are top-level keys that supply a real verifier, command,
+// commit, or receipt-level digest binding sufficient to accompany an
+// unpinned external "$schema" URL.
+var bindingKeys = []string{
+	"verifier",
+	"verified_by",
+	"verification",
+	"command",
+	"commands",
+	"gate_command",
+	"court_command",
+	"verify_command",
+	"commit",
+	"commit_sha",
+	"head",
+	"head_sha",
+	"subject_sha",
+	"digest",
+	"receipt_digest",
+	"sha256",
+	"sha512",
+	"digests_sha512",
+}
+
+// tomlVerifierKeyRe matches recognized verifier-reference keys declared as
+// TOML assignments (ignoring comments and mere section headers such as
+// [verification_gates]).
+var tomlVerifierKeyRe = regexp.MustCompile(`^\s*(?:schema|receipt_schema|verifier|verified_by|verification|verifier_cmd|verifier_script)\s*=`)
+
+// tomlKeyValueRe matches any non-comment TOML key assignment so an empty or
+// prose-only .toml file under receipts/ is flagged as unparseable/unverifiable.
+var tomlKeyValueRe = regexp.MustCompile(`^\s*[A-Za-z0-9_.-]+\s*=`)
+
 // detector is the unexported implementation of llmcheat.Pattern for this
 // pattern. It holds no state: Detect is a pure function of its arguments.
 type detector struct{}
@@ -68,11 +103,14 @@ func init() {
 	llmcheat.Register(detector{})
 }
 
-// Detect reports at most one Match per file: either a "failed to parse as a
-// JSON object" finding, or (if it did parse as an object) a "no verifier
-// key" finding. It only runs on files whose path names a receipts/*.json
-// file; every other path is left alone (zero matches, not an error).
+// Detect reports at most one Match per file: either a "failed to parse"
+// finding, or a "no verifier key" finding. It runs on files whose path names
+// a receipts/*.json or receipts/*.toml file; every other path is left alone
+// (zero matches, not an error).
 func (detector) Detect(path string, content []byte) []llmcheat.Match {
+	if isReceiptTOMLPath(path) {
+		return detectReceiptTOML(path, content)
+	}
 	if !isReceiptJSONPath(path) {
 		return nil
 	}
@@ -97,8 +135,67 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		}}
 	}
 
-	if hasVerifierKey(top) {
+	ok, unpinnedExternalSchema := hasVerifierReference(top)
+	if ok {
 		return nil
+	}
+
+	msg := fmt.Sprintf(
+		"receipt file %q declares no verifier-reference key (looked for one of: %s) — a receipt with no declared way to check it is not falsifiable",
+		path, strings.Join(verifierKeys, ", "),
+	)
+	if unpinnedExternalSchema {
+		msg = fmt.Sprintf(
+			"receipt file %q only declares an unpinned external $schema URL without a verifier/command/commit/digest binding — an external schema URL alone cannot verify or replay the receipt",
+			path,
+		)
+	}
+
+	return []llmcheat.Match{{
+		PatternID: patternID,
+		Category:  category,
+		Path:      path,
+		Line:      firstContentLine(content),
+		Message:   msg,
+		Severity:  llmcheat.SeverityMedium,
+	}}
+}
+
+func detectReceiptTOML(path string, content []byte) []llmcheat.Match {
+	text := strings.ReplaceAll(string(content), "\r\n", "\n")
+	lines := strings.Split(text, "\n")
+
+	hasKeyValue := false
+	hasVerifier := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if tomlKeyValueRe.MatchString(line) {
+			hasKeyValue = true
+		}
+		if tomlVerifierKeyRe.MatchString(line) {
+			hasVerifier = true
+			break
+		}
+	}
+
+	if hasVerifier {
+		return nil
+	}
+	if !hasKeyValue {
+		return []llmcheat.Match{{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      firstContentLine(content),
+			Message: fmt.Sprintf(
+				"TOML receipt file %q contains no key = value assignments — a receipt with no structured fields cannot be mechanically verified",
+				path,
+			),
+			Severity: llmcheat.SeverityHigh,
+		}}
 	}
 
 	return []llmcheat.Match{{
@@ -107,24 +204,105 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		Path:      path,
 		Line:      firstContentLine(content),
 		Message: fmt.Sprintf(
-			"receipt file %q declares no verifier-reference key (looked for one of: %s) — a receipt with no declared way to check it is not falsifiable",
-			path, strings.Join(verifierKeys, ", "),
+			"TOML receipt file %q declares no verifier-reference key (looked for one of: schema, receipt_schema, verifier, verified_by, verification, verifier_cmd, verifier_script) — a receipt with no declared way to verify it is not falsifiable",
+			path,
 		),
 		Severity: llmcheat.SeverityMedium,
 	}}
 }
 
-// hasVerifierKey reports whether top contains any of the recognized
-// verifier-reference keys, exact-case (JSON object keys are case-sensitive;
-// the recognized keys are the conventional lower_snake_case / JSON-Schema
-// "$schema" spellings, not arbitrary case variants).
-func hasVerifierKey(top map[string]json.RawMessage) bool {
+func isReceiptTOMLPath(path string) bool {
+	if strings.ToLower(filepath.Ext(path)) != ".toml" {
+		return false
+	}
+	normalized := "/" + strings.TrimPrefix(filepath.ToSlash(path), "/")
+	return strings.Contains(normalized, "/receipts/")
+}
+
+// hasVerifierReference reports whether top contains a non-empty recognized
+// verifier-reference key. An unpinned external "$schema" URL (any plain
+// http:// URL, or an https:// URL with no digest pin) does NOT satisfy the
+// check unless paired with a non-empty verifier/command/commit/digest binding.
+func hasVerifierReference(top map[string]json.RawMessage) (bool, bool) {
+	sawUnpinnedExternalSchema := false
 	for _, k := range verifierKeys {
-		if _, ok := top[k]; ok {
+		raw, ok := top[k]
+		if !ok || !isNonEmptyJSONValue(raw) {
+			continue
+		}
+		if k == "$schema" && isUnpinnedExternalSchemaURL(raw) {
+			if hasBindingKey(top) {
+				return true, false
+			}
+			sawUnpinnedExternalSchema = true
+			continue
+		}
+		return true, false
+	}
+	return false, sawUnpinnedExternalSchema
+}
+
+func hasBindingKey(top map[string]json.RawMessage) bool {
+	for _, k := range bindingKeys {
+		if raw, ok := top[k]; ok && isNonEmptyJSONValue(raw) {
 			return true
 		}
 	}
 	return false
+}
+
+func isUnpinnedExternalSchemaURL(raw json.RawMessage) bool {
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(s))
+	if strings.HasPrefix(lower, "http://") {
+		return true
+	}
+	if strings.HasPrefix(lower, "https://") {
+		return !hasSchemaDigestPin(lower)
+	}
+	return false
+}
+
+func hasSchemaDigestPin(lowerURL string) bool {
+	for _, marker := range []string{
+		"sha256:", "sha512:",
+		"ni:///sha-256;", "ni:///sha-512;",
+		"?sha256=", "?sha512=",
+		"&sha256=", "&sha512=",
+		"#sha256=", "#sha512=",
+	} {
+		if strings.Contains(lowerURL, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonEmptyJSONValue(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		return strings.TrimSpace(s) != ""
+	}
+	var b bool
+	if err := json.Unmarshal(trimmed, &b); err == nil {
+		return b
+	}
+	var arr []json.RawMessage
+	if err := json.Unmarshal(trimmed, &arr); err == nil {
+		return len(arr) > 0
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err == nil {
+		return len(obj) > 0
+	}
+	return true
 }
 
 // isReceiptJSONPath reports whether path names a JSON file inside a

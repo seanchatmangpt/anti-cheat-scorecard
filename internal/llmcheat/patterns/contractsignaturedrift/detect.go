@@ -84,6 +84,11 @@ var (
 	// parameter name is the last whitespace-separated token of that group,
 	// since an optional type may precede it (":param str name:").
 	sphinxParamRe = regexp.MustCompile(`^:param\s+(.+?)\s*:`)
+
+	rustFnHeaderRe      = regexp.MustCompile(`(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(`)
+	rustAssignedParseRe = regexp.MustCompile(`\blet\s+(?:mut\s+)?[A-Za-z_][A-Za-z0-9_]*\s*(?::[^=;]+)?=\s*(parse_[A-Za-z0-9_]*)\s*\(`)
+	rustBareParseStmtRe = regexp.MustCompile(`(?m)^[ \t]*(?:let\s+_\s*=\s*)?(parse_[A-Za-z0-9_]*)\s*\([^;{}\n]*\)\s*(?:\?|\.unwrap\(\s*\)|\.expect\([^)]*\))?\s*;`)
+	rustCheckFnNameRe   = regexp.MustCompile(`^(?:check|verify|validate|ensure)_`)
 )
 
 // docLine is one physical (or delimiter-trimmed) line of docstring content,
@@ -101,9 +106,12 @@ type documentedParam struct {
 	lineNo uint
 }
 
-// Detect scans one Python file's content and reports each function whose
-// docstring documents a parameter name absent from its real signature.
+// Detect scans Python files for docstring-vs-signature drift and Rust files
+// for discarded parsed secondary values in validation/check functions.
 func (detector) Detect(path string, content []byte) []llmcheat.Match {
+	if strings.EqualFold(filepath.Ext(path), ".rs") {
+		return detectRust(path, content)
+	}
 	if !strings.EqualFold(filepath.Ext(path), ".py") {
 		return nil
 	}
@@ -456,4 +464,163 @@ func lastToken(s string) string {
 		return ""
 	}
 	return fields[len(fields)-1]
+}
+
+func detectRust(path string, content []byte) []llmcheat.Match {
+	cleaned := stripRustCommentsPreserveNewlines(content)
+	var matches []llmcheat.Match
+
+	for _, hm := range rustFnHeaderRe.FindAllSubmatchIndex(cleaned, -1) {
+		fnName := string(cleaned[hm[2]:hm[3]])
+		openParen := hm[1] - 1
+		closeParen := findRustMatching(cleaned, openParen, '(', ')')
+		if closeParen < 0 {
+			continue
+		}
+		braceOpen := findRustBodyBrace(cleaned, closeParen+1)
+		if braceOpen < 0 {
+			continue
+		}
+		braceClose := findRustMatching(cleaned, braceOpen, '{', '}')
+		if braceClose < 0 {
+			continue
+		}
+		body := cleaned[braceOpen+1 : braceClose]
+
+		assigned := map[string]bool{}
+		for _, am := range rustAssignedParseRe.FindAllSubmatch(body, -1) {
+			assigned[string(am[1])] = true
+		}
+
+		isCheckFn := rustCheckFnNameRe.MatchString(fnName)
+		for _, bm := range rustBareParseStmtRe.FindAllSubmatchIndex(body, -1) {
+			parserName := string(body[bm[2]:bm[3]])
+			if !assigned[parserName] && !(isCheckFn && strings.Contains(strings.ToLower(parserName), "ver")) {
+				continue
+			}
+			absOffset := braceOpen + 1 + bm[0]
+			line := uint(1)
+			for _, b := range content[:absOffset] {
+				if b == '\n' {
+					line++
+				}
+			}
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  category,
+				Path:      path,
+				Line:      line,
+				Message: fmt.Sprintf(
+					"function %q calls %s(...) and discards its parsed return value without comparing it to the primary parsed value",
+					fnName, parserName,
+				),
+				Severity: llmcheat.SeverityHigh,
+			})
+		}
+	}
+	return matches
+}
+
+func findRustBodyBrace(src []byte, from int) int {
+	for i := from; i < len(src); i++ {
+		switch src[i] {
+		case '{':
+			return i
+		case ';':
+			return -1
+		case '"':
+			i++
+			for i < len(src) {
+				if src[i] == '\\' && i+1 < len(src) {
+					i += 2
+					continue
+				}
+				if src[i] == '"' {
+					break
+				}
+				i++
+			}
+		}
+	}
+	return -1
+}
+
+func findRustMatching(src []byte, openIdx int, openB, closeB byte) int {
+	depth := 0
+	for i := openIdx; i < len(src); i++ {
+		c := src[i]
+		switch c {
+		case '"':
+			i++
+			for i < len(src) {
+				if src[i] == '\\' && i+1 < len(src) {
+					i += 2
+					continue
+				}
+				if src[i] == '"' {
+					break
+				}
+				i++
+			}
+		case '\'':
+			if i+1 < len(src) && src[i+1] == '\\' {
+				i += 2
+				for i < len(src) && src[i] != '\'' {
+					i++
+				}
+			} else if i+2 < len(src) && src[i+2] == '\'' {
+				i += 2
+			}
+		default:
+			if c == openB {
+				depth++
+			} else if c == closeB {
+				depth--
+				if depth == 0 {
+					return i
+				}
+			}
+		}
+	}
+	return -1
+}
+
+func stripRustCommentsPreserveNewlines(src []byte) []byte {
+	out := make([]byte, len(src))
+	copy(out, src)
+	for i := 0; i < len(out); {
+		if out[i] == '/' && i+1 < len(out) && out[i+1] == '/' {
+			for i < len(out) && out[i] != '\n' {
+				out[i] = ' '
+				i++
+			}
+			continue
+		}
+		if out[i] == '/' && i+1 < len(out) && out[i+1] == '*' {
+			depth := 1
+			out[i], out[i+1] = ' ', ' '
+			i += 2
+			for i < len(out) && depth > 0 {
+				if out[i] == '/' && i+1 < len(out) && out[i+1] == '*' {
+					depth++
+					out[i], out[i+1] = ' ', ' '
+					i += 2
+					continue
+				}
+				if out[i] == '*' && i+1 < len(out) && out[i+1] == '/' {
+					depth--
+					out[i], out[i+1] = ' ', ' '
+					i += 2
+					continue
+				}
+				if out[i] != '\n' {
+					out[i] = ' '
+				}
+				i++
+			}
+			continue
+		}
+		i++
+	}
+	return out
 }

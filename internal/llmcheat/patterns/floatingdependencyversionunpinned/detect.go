@@ -38,6 +38,10 @@
 //   - go.mod-shaped require lines: a require entry whose version field is
 //     the literal "latest" pseudo-version, which floats to whatever is
 //     newest at resolution time instead of naming a pinned module version.
+//   - mix.exs (Elixir Mix): a dependency tuple `{:name, ">= X.Y.Z", ...}` or
+//     `{:name, "> X.Y.Z", ...}` with no upper bound ("<", "<=", "~>", or "==").
+//     Elixir's pessimistic "~>" operator and exact "==" (or bare) versions
+//     are treated as bounded/pinned and are not flagged.
 //
 // This matters even when a lockfile (package-lock.json, Cargo.lock,
 // poetry.lock, go.sum) exists elsewhere in the repository, because the
@@ -464,6 +468,80 @@ func detectGoMod(path string, content []byte) []llmcheat.Match {
 	return matches
 }
 
+// ---- mix.exs (Elixir Mix) ------------------------------------------------
+
+// mixDepTupleRe matches one Elixir dependency tuple line in mix.exs:
+// `{:ggen_igniter, ">= 26.9.31", only: [:dev, :test], runtime: false}`.
+// Path/git deps (e.g. `{:reactor_process, path: "vendor/reactor_process"}`)
+// have no quoted second element and are naturally ignored.
+var mixDepTupleRe = regexp.MustCompile(`^\{:([a-z][a-zA-Z0-9_]*)\s*,\s*"([^"]+)"(?:\s*,|\s*\})`)
+
+// mixOrSplitRe splits Mix requirement disjunctions ("or"), case-insensitively.
+var mixOrSplitRe = regexp.MustCompile(`(?i)\s+or\s+`)
+
+// classifyElixirRequirement reports whether a Mix version requirement string
+// contains an unbounded ">=" or ">" clause with no upper bound ("<", "<=",
+// "~>", or exact "==" pin). In Elixir Mix, "~>" is an upper-bounded
+// pessimistic constraint (e.g. "~> 26.10.2" means ">= 26.10.2 and < 26.11.0"),
+// and a bare "1.2.3" means "== 1.2.3", so neither is flagged.
+func classifyElixirRequirement(req string) (floating bool, reason string) {
+	trimmed := strings.TrimSpace(req)
+	if trimmed == "" {
+		return false, ""
+	}
+	for _, clause := range mixOrSplitRe.Split(trimmed, -1) {
+		c := strings.TrimSpace(clause)
+		if c == "" {
+			continue
+		}
+		if strings.Contains(c, "==") || strings.Contains(c, "~>") || strings.Contains(c, "<") {
+			continue
+		}
+		if strings.Contains(c, ">=") {
+			return true, `unbounded ">=" constraint has no upper bound`
+		}
+		if strings.Contains(c, ">") {
+			return true, `unbounded ">" constraint has no upper bound`
+		}
+	}
+	return false, ""
+}
+
+func detectMixExs(path string, content []byte) []llmcheat.Match {
+	var matches []llmcheat.Match
+	scanner := bufio.NewScanner(bytes.NewReader(content))
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	var lineNum uint
+	for scanner.Scan() {
+		lineNum++
+		trimmed := strings.TrimSpace(scanner.Text())
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		m := mixDepTupleRe.FindStringSubmatch(trimmed)
+		if m == nil {
+			continue
+		}
+		name, version := m[1], m[2]
+		floating, reason := classifyElixirRequirement(version)
+		if !floating {
+			continue
+		}
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      lineNum,
+			Message: fmt.Sprintf(
+				"dependency %q uses floating version requirement %q (%s); add an upper bound or pin with \"~>\"/\"==\" instead",
+				name, version, reason),
+			Severity: llmcheat.SeverityMedium,
+		})
+	}
+	return matches
+}
+
 // ---- Pattern implementation ----------------------------------------------
 
 // detector implements llmcheat.Pattern. It carries no state: Detect
@@ -489,6 +567,8 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		return detectRequirementsTxt(path, content)
 	case base == "go.mod":
 		return detectGoMod(path, content)
+	case base == "mix.exs":
+		return detectMixExs(path, content)
 	default:
 		return nil
 	}

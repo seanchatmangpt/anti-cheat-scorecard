@@ -237,6 +237,67 @@ func TestDetect_EmptyContent_ProducesNoMatch(t *testing.T) {
 	}
 }
 
+func TestDetect_EcosystemLockToml_DistinctSections_ProducesNoMatch(t *testing.T) {
+	content := []byte(
+		"version = 1\n" +
+			"\n" +
+			"[ggen_ecosystem]\n" +
+			"sha = \"" + sha1A + "\"\n" +
+			"digest = \"sha256:" + sha256A + "\"\n" +
+			"\n" +
+			"[ggen_igniter]\n" +
+			"sha = \"" + sha1B + "\"\n" +
+			"version = \"26.9.31\"\n",
+	)
+	matches := (detector{}).Detect("ecosystem.lock.toml", content)
+	if len(matches) != 0 {
+		t.Fatalf("Detect() returned %d matches for distinct TOML sections, want 0; matches=%+v", len(matches), matches)
+	}
+}
+
+func TestDetect_EcosystemLockToml_SameSectionDigestConflict_ProducesMatch(t *testing.T) {
+	content := []byte(
+		"[ggen_ecosystem]\n" +
+			"digest = \"sha256:" + sha256A + "\"\n" +
+			"\n" +
+			"[ggen_ecosystem]\n" +
+			"digest = \"sha256:" + sha256B + "\"\n",
+	)
+	matches := (detector{}).Detect("ecosystem.lock.toml", content)
+	if len(matches) != 1 {
+		t.Fatalf("Detect() returned %d matches, want 1; matches=%+v", len(matches), matches)
+	}
+	assertMatch(t, matches[0], 5)
+}
+
+func TestDetect_MixLock_DuplicateConflictingChecksum_ProducesMatch(t *testing.T) {
+	content := []byte(
+		"%{\n" +
+			`  "ash": {:hex, :ash, "3.39.1", "` + sha256A + `", [:mix], [], "hexpm", "` + sha256A + `"},` + "\n" +
+			`  "ash": {:hex, :ash, "3.39.1", "` + sha256B + `", [:mix], [], "hexpm", "` + sha256B + `"},` + "\n" +
+			"}\n",
+	)
+	matches := (detector{}).Detect("mix.lock", content)
+	if len(matches) != 2 {
+		t.Fatalf("Detect() returned %d matches (inner + outer conflict), want 2; matches=%+v", len(matches), matches)
+	}
+	assertMatch(t, matches[0], 3)
+	assertMatch(t, matches[1], 3)
+}
+
+func TestDetect_MixLock_CleanDistinctPackages_ProducesNoMatch(t *testing.T) {
+	content := []byte(
+		"%{\n" +
+			`  "ash": {:hex, :ash, "3.39.1", "` + sha256A + `", [:mix], [], "hexpm", "` + sha256B + `"},` + "\n" +
+			`  "jason": {:hex, :jason, "1.4.5", "` + sha256B + `", [:mix], [], "hexpm", "` + sha256A + `"},` + "\n" +
+			"}\n",
+	)
+	matches := (detector{}).Detect("mix.lock", content)
+	if len(matches) != 0 {
+		t.Fatalf("Detect() returned %d matches for clean mix.lock, want 0; matches=%+v", len(matches), matches)
+	}
+}
+
 func TestID(t *testing.T) {
 	d := detector{}
 	if got := d.ID(); got != "lockfile-checksum-mismatch" {

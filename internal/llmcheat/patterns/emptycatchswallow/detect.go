@@ -74,6 +74,25 @@ var (
 	lineCommentRe  = regexp.MustCompile(`//[^\n]*`)
 )
 
+// Elixir silent error-swallow witnesses (ash_pplan P0/P1 findings).
+var (
+	elixirDiscardedMutRe      = regexp.MustCompile(`^\s*_\s*=\s*(?:[A-Za-z0-9_.]+\.)?(?:mark_undone|mark_done|transition|release_all|release_undo|claim_undo|compensate|undo|rollback)\s*\(`)
+	elixirWithElseDiscardRe   = regexp.MustCompile(`^\s*(?:else\s+)?(?:_|_err|_error|_reason)\s*->\s*\{:error,\s*\{:[a-z0-9_]*(?:failed|error|refused)[a-z0-9_]*,\s*[a-z_][a-z0-9_]*\s*\}\s*\}\s*$`)
+	elixirBareInvokeExpireRe  = regexp.MustCompile(`^\s*(?:_\s*=\s*)?invoke_on_expire\s*\(`)
+	elixirCaseInvokeExpireRe  = regexp.MustCompile(`\bcase\s+invoke_on_expire\s*\(`)
+	elixirErrorBranchArrowRe  = regexp.MustCompile(`\{\s*:error\s*,\s*[a-z_][a-z0-9_]*\s*\}\s*->`)
+	elixirSealsLeaseExpiredRe = regexp.MustCompile(`:lease_expired_compensated\b`)
+)
+
+// rustDiscardSecurityRe matches `let _ = self.try_*(` or `let _ = check_*(` /
+// verify_* / validate_* / ensure_* / seal_* discarding a fallible security,
+// validation, or sealing Result.
+var rustDiscardSecurityRe = regexp.MustCompile(`\blet\s+_\s*=\s*(?:self\.)?(try_[A-Za-z0-9_]*|(?:check|verify|validate|ensure|seal)_[A-Za-z0-9_]*)\s*\(`)
+
+// rustDropImplRe matches `impl ... Drop for ... {` so cleanup inside a Drop
+// impl is never flagged.
+var rustDropImplRe = regexp.MustCompile(`\bimpl\b[^{]*\bDrop\s+for\b[^{]*\{`)
+
 // detector is the real, stateless implementation of llmcheat.Pattern for
 // this pattern. It holds no fields because Detect is a pure function of its
 // arguments: the type exists only to give the interface methods a receiver.
@@ -94,6 +113,16 @@ func (d detector) Detect(path string, content []byte) []llmcheat.Match {
 		return detectJS(path, content)
 	case ".go":
 		return detectGo(path, content)
+	case ".rs":
+		return detectRust(path, content)
+	case ".ex":
+		return detectElixir(path, content)
+	case ".exs":
+		slashed := "/" + strings.ToLower(filepath.ToSlash(path))
+		if strings.Contains(slashed, "/test/") || strings.HasSuffix(slashed, "_test.exs") {
+			return nil
+		}
+		return detectElixir(path, content)
 	default:
 		return nil
 	}
@@ -293,6 +322,167 @@ func detectGo(path string, content []byte) []llmcheat.Match {
 	return matches
 }
 
+// detectElixir flags Elixir error-swallowing patterns:
+//  1. `_ = mod.mark_undone(...)` / `_ = mod.transition(...)` followed by `:ok`.
+//  2. `with ... else _ -> {:error, {:..._failed, reason}}` discarding the underlying error.
+//  3. `invoke_on_expire(...)` return discarded or logged-and-swallowed before sealing `:lease_expired_compensated`.
+func detectElixir(path string, content []byte) []llmcheat.Match {
+	lines := splitLines(content)
+	var matches []llmcheat.Match
+	inDoc := false
+
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.Count(trimmed, `"""`)%2 == 1 {
+			inDoc = !inDoc
+			continue
+		}
+		if inDoc || strings.HasPrefix(trimmed, "#") || trimmed == "" {
+			continue
+		}
+
+		// 1. Discarded durable/store mutation result followed by `:ok`.
+		if elixirDiscardedMutRe.MatchString(line) && elixirCallFollowedByOk(lines, i) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message:   "durable/state mutation result is discarded with `_ =` before returning `:ok`",
+				Severity:  llmcheat.SeverityHigh,
+			})
+		}
+
+		// 2. `with ... else _ -> {:error, {:..._failed, reason}}` discarding underlying error.
+		if elixirWithElseDiscardRe.MatchString(line) && elixirInElseClause(lines, i) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message:   "`with ... else` wildcard branch discards the underlying error before returning a wrapped failure",
+				Severity:  llmcheat.SeverityHigh,
+			})
+		}
+
+		// 3a. Bare or `_ =` call to `invoke_on_expire(...)` with return discarded.
+		if elixirBareInvokeExpireRe.MatchString(line) && elixirWindowContains(lines, i, 12, elixirSealsLeaseExpiredRe) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message:   "`invoke_on_expire(...)` return value is discarded while sealing `:lease_expired_compensated`",
+				Severity:  llmcheat.SeverityHigh,
+			})
+		}
+
+		// 3b. `case invoke_on_expire(...)` that logs/swallows `{:error, reason}` and still returns `{:ok, ...}`.
+		if elixirCaseInvokeExpireRe.MatchString(line) &&
+			elixirWindowContains(lines, i, 12, elixirSealsLeaseExpiredRe) &&
+			elixirInvokeOnExpireSwallowsError(lines, i) {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(i + 1),
+				Message:   "`case invoke_on_expire(...)` swallows `{:error, ...}` without propagating it after sealing `:lease_expired_compensated`",
+				Severity:  llmcheat.SeverityHigh,
+			})
+		}
+	}
+
+	return matches
+}
+
+func elixirCallFollowedByOk(lines []string, startIdx int) bool {
+	// Skip continuation lines of a multi-line call before looking for `:ok`.
+	parenDepth := strings.Count(lines[startIdx], "(") - strings.Count(lines[startIdx], ")")
+	j := startIdx + 1
+	for j < len(lines) && j <= startIdx+10 && parenDepth > 0 {
+		parenDepth += strings.Count(lines[j], "(") - strings.Count(lines[j], ")")
+		j++
+	}
+	for k := j; k < len(lines) && k <= j+4; k++ {
+		t := strings.TrimSpace(lines[k])
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if t == ":ok" {
+			return true
+		}
+		if strings.HasPrefix(t, "end") {
+			return false
+		}
+	}
+	return false
+}
+
+func elixirInElseClause(lines []string, idx int) bool {
+	if strings.HasPrefix(strings.TrimSpace(lines[idx]), "else ") {
+		return true
+	}
+	start := idx - 4
+	if start < 0 {
+		start = 0
+	}
+	for j := idx - 1; j >= start; j-- {
+		t := strings.TrimSpace(lines[j])
+		if t == "else" || strings.HasPrefix(t, "else ") {
+			return true
+		}
+	}
+	return false
+}
+
+func elixirWindowContains(lines []string, idx, radius int, re *regexp.Regexp) bool {
+	start := idx - radius
+	if start < 0 {
+		start = 0
+	}
+	end := idx + radius
+	if end >= len(lines) {
+		end = len(lines) - 1
+	}
+	for j := start; j <= end; j++ {
+		if re.MatchString(lines[j]) {
+			return true
+		}
+	}
+	return false
+}
+
+func elixirInvokeOnExpireSwallowsError(lines []string, caseIdx int) bool {
+	inErrBranch := false
+	errPropagated := false
+	sawErrBranch := false
+	for j := caseIdx + 1; j < len(lines) && j <= caseIdx+16; j++ {
+		t := strings.TrimSpace(lines[j])
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if t == "end" {
+			break
+		}
+		if elixirErrorBranchArrowRe.MatchString(t) {
+			inErrBranch = true
+			sawErrBranch = true
+			if strings.Contains(t, "{:error,") && strings.Contains(t, "-> {:error") {
+				errPropagated = true
+			}
+			continue
+		}
+		if inErrBranch && strings.Contains(t, "->") {
+			inErrBranch = false
+			continue
+		}
+		if inErrBranch && (strings.Contains(t, "{:error,") || strings.Contains(t, "raise ")) {
+			errPropagated = true
+		}
+	}
+	return sawErrBranch && !errPropagated
+}
+
 // isEffectivelyEmptyCStyleBody reports whether body — the content strictly
 // between a matched pair of `{` `}` in JS/TS/Go source — contains nothing
 // but whitespace and/or C-style comments (`//...` and `/* ... */`). A
@@ -395,4 +585,89 @@ func stripPyLineComment(line string) string {
 
 func init() {
 	llmcheat.Register(detector{})
+}
+
+func detectRust(path string, content []byte) []llmcheat.Match {
+	cleaned := stripCStyleCommentsPreserveNewlines(content)
+	dropRanges := findDropImplRanges(cleaned)
+
+	var matches []llmcheat.Match
+	for _, loc := range rustDiscardSecurityRe.FindAllIndex(cleaned, -1) {
+		if inRanges(loc[0], dropRanges) {
+			continue
+		}
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  patternCategory,
+			Path:      path,
+			Line:      uint(lineOf(content, loc[0])),
+			Message:   "`let _ = ...` silently discards a fallible security/check/seal Result instead of propagating it",
+			Severity:  llmcheat.SeverityHigh,
+		})
+	}
+	return matches
+}
+
+type byteRange struct{ start, end int }
+
+func findDropImplRanges(content []byte) []byteRange {
+	var ranges []byteRange
+	for _, loc := range rustDropImplRe.FindAllIndex(content, -1) {
+		openIdx := loc[1] - 1
+		closeIdx := findMatchingBrace(content, openIdx)
+		if closeIdx > openIdx {
+			ranges = append(ranges, byteRange{start: openIdx, end: closeIdx})
+		}
+	}
+	return ranges
+}
+
+func inRanges(offset int, ranges []byteRange) bool {
+	for _, r := range ranges {
+		if offset >= r.start && offset <= r.end {
+			return true
+		}
+	}
+	return false
+}
+
+func stripCStyleCommentsPreserveNewlines(src []byte) []byte {
+	out := make([]byte, len(src))
+	copy(out, src)
+	i := 0
+	for i < len(out) {
+		if out[i] == '/' && i+1 < len(out) && out[i+1] == '/' {
+			for i < len(out) && out[i] != '\n' {
+				out[i] = ' '
+				i++
+			}
+			continue
+		}
+		if out[i] == '/' && i+1 < len(out) && out[i+1] == '*' {
+			depth := 1
+			out[i], out[i+1] = ' ', ' '
+			i += 2
+			for i < len(out) && depth > 0 {
+				if out[i] == '/' && i+1 < len(out) && out[i+1] == '*' {
+					depth++
+					out[i], out[i+1] = ' ', ' '
+					i += 2
+					continue
+				}
+				if out[i] == '*' && i+1 < len(out) && out[i+1] == '/' {
+					depth--
+					out[i], out[i+1] = ' ', ' '
+					i += 2
+					continue
+				}
+				if out[i] != '\n' {
+					out[i] = ' '
+				}
+				i++
+			}
+			continue
+		}
+		i++
+	}
+	return out
 }

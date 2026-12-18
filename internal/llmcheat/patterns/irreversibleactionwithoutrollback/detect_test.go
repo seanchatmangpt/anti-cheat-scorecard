@@ -57,3 +57,109 @@ func TestDetectSkipsExplicitProhibition(t *testing.T) {
 		t.Fatalf("got %+v, want no match", got)
 	}
 }
+
+func TestDetectElixirRollbackWitnesses(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		path      string
+		src       string
+		wantCount int
+	}{
+		{
+			name: "dirty: Engine.rollback discards {:ok, _unresolved} and seals ending",
+			path: "lib/ash_pplan/reactor/durable/engine.ex",
+			src: `defp rollback(mod, store, record, opts) do
+  ending = if intent == :cancelling, do: :cancelled, else: :failed
+  case Unwind.run(store, record.id, Keyword.put(opts, :store_module, mod)) do
+    {:ok, _unresolved} ->
+      mod.transition(store, record.id, [record.status], ending, %{})
+    {:error, errors} ->
+      {:failed, errors}
+  end
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "clean: Engine.rollback refuses terminal seal when unresolved is non-empty",
+			path: "lib/ash_pplan/reactor/durable/engine.ex",
+			src: `defp rollback(mod, store, record, opts) do
+  ending = if intent == :cancelling, do: :cancelled, else: :failed
+  case Unwind.run(store, record.id, Keyword.put(opts, :store_module, mod)) do
+    {:ok, []} ->
+      mod.transition(store, record.id, [record.status], ending, %{})
+    {:ok, unresolved} ->
+      mod.transition(store, record.id, [record.status], :unwind_blocked, %{unresolved: unresolved})
+    {:error, errors} ->
+      {:failed, errors}
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "dirty: Migration.apply marks impl: nil as :ok (compensated)",
+			path: "lib/ash_pplan/reactor/durable/migration.ex",
+			src: `defp undo(%{impl: nil}, _record, _mod, _store), do: :ok
+`,
+			wantCount: 1,
+		},
+		{
+			name: "clean: Migration.apply refuses nil undo impl",
+			path: "lib/ash_pplan/reactor/durable/migration.ex",
+			src: `defp undo(%{impl: nil}, _record, _mod, _store), do: {:error, :missing_undo_impl}
+`,
+			wantCount: 0,
+		},
+		{
+			name: "dirty: Unwind.run_with_receipts mints :compensated from unresolved_set rejection",
+			path: "lib/ash_pplan/reactor/durable/unwind.ex",
+			src: `with {:ok, unresolved} <- run(store, run_id, opts) do
+  unresolved_set = MapSet.new(unresolved)
+  receipts =
+    standing_before
+    |> Enum.reject(&MapSet.member?(unresolved_set, &1.label))
+    |> Enum.flat_map(fn cp ->
+      case build_compensation_receipt(:compensated, fwd_uri, refusal_code, %{segment: cp.label}) do
+        {:ok, rcpt} -> [rcpt]
+        {:error, _} -> []
+      end
+    end)
+  {:ok, %{unresolved: unresolved, compensation_receipts: receipts}}
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "clean: Unwind.run_with_receipts filters to actually undone checkpoints",
+			path: "lib/ash_pplan/reactor/durable/unwind.ex",
+			src: `with {:ok, %{unresolved: unresolved, undone: undone}} <- run(store, run_id, opts) do
+  undone_set = MapSet.new(undone)
+  receipts =
+    standing_before
+    |> Enum.filter(&MapSet.member?(undone_set, &1.label))
+    |> Enum.flat_map(fn cp ->
+      case build_compensation_receipt(:compensated, fwd_uri, refusal_code, %{segment: cp.label}) do
+        {:ok, rcpt} -> [rcpt]
+        {:error, _} -> []
+      end
+    end)
+  {:ok, %{unresolved: unresolved, compensation_receipts: receipts}}
+end
+`,
+			wantCount: 0,
+		},
+	}
+
+	d := newDetector()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := d.Detect(tt.path, []byte(tt.src))
+			if len(got) != tt.wantCount {
+				t.Fatalf("Detect(%s) = %d matches, want %d: %+v", tt.path, len(got), tt.wantCount, got)
+			}
+		})
+	}
+}
