@@ -41,6 +41,7 @@ import (
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
+	"github.com/ossf/scorecard/v5/internal/llmcheat/elixirast"
 )
 
 const (
@@ -76,17 +77,28 @@ var (
 
 // Elixir silent error-swallow witnesses (ash_pplan P0/P1 findings).
 var (
-	elixirDiscardedMutRe             = regexp.MustCompile(`^\s*_\s*=\s*(?:[A-Za-z0-9_.]+\.)?(?:mark_undone|mark_done|transition|release_all|release_undo|claim_undo|compensate|undo|rollback)\s*\(`)
-	elixirWithElseDiscardRe          = regexp.MustCompile(`^\s*(?:else\s+)?(?:_|_err|_error|_reason)\s*->\s*\{:error,\s*\{:[a-z0-9_]*(?:failed|error|refused)[a-z0-9_]*,\s*[a-z_][a-z0-9_]*\s*\}\s*\}\s*$`)
-	elixirBareInvokeExpireRe         = regexp.MustCompile(`^\s*(?:_\s*=\s*)?invoke_on_expire\s*\(`)
-	elixirCaseInvokeExpireRe         = regexp.MustCompile(`\bcase\s+invoke_on_expire\s*\(`)
-	elixirErrorBranchArrowRe         = regexp.MustCompile(`\{\s*:error\s*,\s*[a-z_][a-z0-9_]*\s*\}\s*->`)
-	elixirSealsLeaseExpiredRe        = regexp.MustCompile(`:lease_expired_compensated\b`)
-	elixirRescueCatchInlineSwallowRe = regexp.MustCompile(`^\s*(?:rescue|catch)\s+_[A-Za-z0-9_]*(?:\s*,\s*_[A-Za-z0-9_]*)?\s*->\s*:ok(?:\s*#.*)?$`)
-	elixirRescueCatchHeaderRe        = regexp.MustCompile(`^\s*(?:rescue|catch)\s*(?:#.*)?$`)
-	elixirWildcardArrowOkRe          = regexp.MustCompile(`^\s*_[A-Za-z0-9_]*(?:\s*,\s*_[A-Za-z0-9_]*)?\s*->\s*:ok(?:\s*#.*)?$`)
-	elixirWildcardArrowOnlyRe        = regexp.MustCompile(`^\s*_[A-Za-z0-9_]*(?:\s*,\s*_[A-Za-z0-9_]*)?\s*->\s*(?:#.*)?$`)
+	elixirDiscardedAssignRe    = regexp.MustCompile(`^\s*_\s*=`)
+	elixirElseDiscardPatternRe = regexp.MustCompile(`^_(?:err|error|reason)?$`)
+	elixirElseWrappedErrBodyRe = regexp.MustCompile(`^\s*\{:error,\s*\{:[a-z0-9_]*(?:failed|error|refused)[a-z0-9_]*,\s*[a-z_][a-z0-9_]*\s*\}\s*\}\s*$`)
+	elixirWithElseDiscardRe    = regexp.MustCompile(`^\s*(?:else\s+)?(?:_|_err|_error|_reason)\s*->\s*\{:error,\s*\{:[a-z0-9_]*(?:failed|error|refused)[a-z0-9_]*,\s*[a-z_][a-z0-9_]*\s*\}\s*\}\s*$`)
+	elixirBareInvokeExpireRe   = regexp.MustCompile(`^\s*(?:_\s*=\s*)?invoke_on_expire\s*\(`)
+	elixirCaseInvokeExpireRe   = regexp.MustCompile(`\bcase\s+invoke_on_expire\s*\(`)
+	elixirErrorBranchArrowRe   = regexp.MustCompile(`\{\s*:error\s*,\s*[a-z_][a-z0-9_]*\s*\}\s*->`)
+	elixirSealsLeaseExpiredRe  = regexp.MustCompile(`:lease_expired_compensated\b`)
+	elixirWildcardTokenRe      = regexp.MustCompile(`^_[A-Za-z0-9_]*$`)
 )
+
+var elixirMutationCallNames = map[string]bool{
+	"mark_undone":  true,
+	"mark_done":    true,
+	"transition":   true,
+	"release_all":  true,
+	"release_undo": true,
+	"claim_undo":   true,
+	"compensate":   true,
+	"undo":         true,
+	"rollback":     true,
+}
 
 // rustDiscardSecurityRe matches `let _ = self.try_*(` or `let _ = check_*(` /
 // verify_* / validate_* / ensure_* / seal_* discarding a fallible security,
@@ -326,137 +338,139 @@ func detectGo(path string, content []byte) []llmcheat.Match {
 	return matches
 }
 
-// detectElixir flags Elixir error-swallowing patterns:
+// detectElixir flags Elixir error-swallowing patterns using elixirast so
+// `#` comments, `@doc`/`@moduledoc`, strings, and heredocs are ignored:
 //  1. `_ = mod.mark_undone(...)` / `_ = mod.transition(...)` followed by `:ok`.
 //  2. `with ... else _ -> {:error, {:..._failed, reason}}` discarding the underlying error.
 //  3. `invoke_on_expire(...)` return discarded or logged-and-swallowed before sealing `:lease_expired_compensated`.
+//  4. `rescue`/`catch` wildcard clauses whose body silently swallows the exception/throw.
 func detectElixir(path string, content []byte) []llmcheat.Match {
+	ast := elixirast.Parse(path, string(content))
+	if ast == nil {
+		return nil
+	}
 	lines := splitLines(content)
 	var matches []llmcheat.Match
-	inDoc := false
+	seen := make(map[string]bool)
+	emit := func(rule string, line uint, msg string) {
+		if line == 0 {
+			line = 1
+		}
+		key := rule + ":" + string(rune(0)) + uintToString(line)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  patternCategory,
+			Path:      path,
+			Line:      line,
+			Message:   msg,
+			Severity:  llmcheat.SeverityHigh,
+		})
+	}
 
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.Count(trimmed, `"""`)%2 == 1 {
-			inDoc = !inDoc
+	// 1 & 3. Walk parsed AST calls (immune to comments, @doc/@moduledoc, strings, heredocs).
+	for _, call := range elixirast.AllCalls(ast) {
+		lineNo := elixirSpanLine(call.Span)
+		idx := int(lineNo) - 1
+		if idx < 0 || idx >= len(lines) {
 			continue
 		}
-		if inDoc || strings.HasPrefix(trimmed, "#") || trimmed == "" {
-			continue
-		}
+		line := lines[idx]
 
 		// 1. Discarded durable/store mutation result followed by `:ok`.
-		if elixirDiscardedMutRe.MatchString(line) && elixirCallFollowedByOk(lines, i) {
-			matches = append(matches, llmcheat.Match{
-				PatternID: patternID,
-				Category:  patternCategory,
-				Path:      path,
-				Line:      uint(i + 1),
-				Message:   "durable/state mutation result is discarded with `_ =` before returning `:ok`",
-				Severity:  llmcheat.SeverityHigh,
-			})
+		if elixirMutationCallNames[call.Name] && elixirDiscardedAssignRe.MatchString(line) && elixirCallFollowedByOk(lines, idx) {
+			emit("discard-mut", lineNo, "durable/state mutation result is discarded with `_ =` before returning `:ok`")
 		}
 
-		// 2. `with ... else _ -> {:error, {:..._failed, reason}}` discarding underlying error.
-		if elixirWithElseDiscardRe.MatchString(line) && elixirInElseClause(lines, i) {
-			matches = append(matches, llmcheat.Match{
-				PatternID: patternID,
-				Category:  patternCategory,
-				Path:      path,
-				Line:      uint(i + 1),
-				Message:   "`with ... else` wildcard branch discards the underlying error before returning a wrapped failure",
-				Severity:  llmcheat.SeverityHigh,
-			})
+		// 3a & 3b. `invoke_on_expire(...)` discarded or swallowed while sealing `:lease_expired_compensated`.
+		if call.Name == "invoke_on_expire" && elixirWindowContains(lines, idx, 12, elixirSealsLeaseExpiredRe) {
+			if elixirBareInvokeExpireRe.MatchString(line) {
+				emit("invoke-bare", lineNo, "`invoke_on_expire(...)` return value is discarded while sealing `:lease_expired_compensated`")
+			} else if elixirCaseInvokeExpireRe.MatchString(line) && elixirInvokeOnExpireSwallowsError(lines, idx) {
+				emit("invoke-case", lineNo, "`case invoke_on_expire(...)` swallows `{:error, ...}` without propagating it after sealing `:lease_expired_compensated`")
+			}
 		}
+	}
 
-		// 3a. Bare or `_ =` call to `invoke_on_expire(...)` with return discarded.
-		if elixirBareInvokeExpireRe.MatchString(line) && elixirWindowContains(lines, i, 12, elixirSealsLeaseExpiredRe) {
-			matches = append(matches, llmcheat.Match{
-				PatternID: patternID,
-				Category:  patternCategory,
-				Path:      path,
-				Line:      uint(i + 1),
-				Message:   "`invoke_on_expire(...)` return value is discarded while sealing `:lease_expired_compensated`",
-				Severity:  llmcheat.SeverityHigh,
-			})
+	// 2. `with ... else _ -> {:error, {:..._failed, reason}}` discarding underlying error.
+	elseClauses := elixirast.AllClauses(ast, "else")
+	for _, fn := range elixirast.AllFuncs(ast) {
+		elseClauses = append(elseClauses, fn.ElseClauses...)
+	}
+	for _, cl := range elseClauses {
+		pat := strings.TrimSpace(cl.Pattern)
+		body := strings.TrimSpace(cl.BodyText)
+		if pat != "" {
+			if elixirElseDiscardPatternRe.MatchString(pat) && elixirElseWrappedErrBodyRe.MatchString(body) {
+				emit("else-discard", elixirSpanLine(cl.Span), "`with ... else` wildcard branch discards the underlying error before returning a wrapped failure")
+			}
+			continue
 		}
-
-		// 3b. `case invoke_on_expire(...)` that logs/swallows `{:error, reason}` and still returns `{:ok, ...}`.
-		if elixirCaseInvokeExpireRe.MatchString(line) &&
-			elixirWindowContains(lines, i, 12, elixirSealsLeaseExpiredRe) &&
-			elixirInvokeOnExpireSwallowsError(lines, i) {
-			matches = append(matches, llmcheat.Match{
-				PatternID: patternID,
-				Category:  patternCategory,
-				Path:      path,
-				Line:      uint(i + 1),
-				Message:   "`case invoke_on_expire(...)` swallows `{:error, ...}` without propagating it after sealing `:lease_expired_compensated`",
-				Severity:  llmcheat.SeverityHigh,
-			})
+		baseLine := elixirSpanLine(cl.Span)
+		for offset, bl := range strings.Split(strings.ReplaceAll(cl.BodyText, "\r\n", "\n"), "\n") {
+			if elixirWithElseDiscardRe.MatchString(bl) {
+				emit("else-discard", baseLine+uint(offset), "`with ... else` wildcard branch discards the underlying error before returning a wrapped failure")
+			}
 		}
+	}
 
-		// 4. Elixir `rescue _ -> :ok` / `catch _, _ -> :ok` (including named underscore binders like `_err`).
-		if elixirRescueCatchInlineSwallowRe.MatchString(line) ||
-			(elixirWildcardArrowOkRe.MatchString(line) && elixirInRescueOrCatchClause(lines, i)) ||
-			(elixirWildcardArrowOnlyRe.MatchString(line) && elixirInRescueOrCatchClause(lines, i) && elixirNextCodeLineIsOk(lines, i)) {
-			matches = append(matches, llmcheat.Match{
-				PatternID: patternID,
-				Category:  patternCategory,
-				Path:      path,
-				Line:      uint(i + 1),
-				Message:   "`rescue`/`catch` wildcard clause silently swallows the exception/throw and returns `:ok`",
-				Severity:  llmcheat.SeverityHigh,
-			})
+	// 4. Elixir `rescue` / `catch` wildcard clauses whose body silently swallows.
+	for _, cl := range elixirast.AllRescues(ast) {
+		if elixirIsWildcardPattern(cl.Pattern) && elixirast.IsSilentSwallowBody(cl.BodyText) {
+			emit("rescue-catch", elixirSpanLine(cl.Span), "`rescue`/`catch` wildcard clause silently swallows the exception/throw and returns `:ok`")
+		}
+	}
+	for _, cl := range elixirast.AllCatches(ast) {
+		if elixirIsWildcardPattern(cl.Pattern) && elixirast.IsSilentSwallowBody(cl.BodyText) {
+			emit("rescue-catch", elixirSpanLine(cl.Span), "`rescue`/`catch` wildcard clause silently swallows the exception/throw and returns `:ok`")
 		}
 	}
 
 	return matches
 }
 
-func elixirInRescueOrCatchClause(lines []string, idx int) bool {
-	for j := idx - 1; j >= 0 && j >= idx-20; j-- {
-		t := strings.TrimSpace(lines[j])
-		if t == "" || strings.HasPrefix(t, "#") {
-			continue
-		}
-		if elixirRescueCatchHeaderRe.MatchString(lines[j]) {
-			return true
-		}
-		if t == "try" || t == "else" || t == "after" || t == "end" ||
-			strings.HasPrefix(t, "def ") || strings.HasPrefix(t, "defp ") ||
-			strings.HasPrefix(t, "case ") || strings.HasPrefix(t, "cond ") ||
-			strings.HasPrefix(t, "with ") || strings.HasPrefix(t, "receive ") {
-			return false
-		}
+func elixirSpanLine(sp elixirast.Span) uint {
+	if sp.Line > 0 {
+		return uint(sp.Line)
 	}
-	return false
+	return 1
 }
 
-func elixirNextCodeLineIsOk(lines []string, idx int) bool {
-	for j := idx + 1; j < len(lines) && j <= idx+6; j++ {
-		t := strings.TrimSpace(lines[j])
-		if t == "" || strings.HasPrefix(t, "#") {
-			continue
-		}
-		if hash := strings.IndexByte(t, '#'); hash >= 0 {
-			t = strings.TrimSpace(t[:hash])
-		}
-		if t != ":ok" {
-			return false
-		}
-		for k := j + 1; k < len(lines) && k <= j+4; k++ {
-			next := strings.TrimSpace(lines[k])
-			if next == "" || strings.HasPrefix(next, "#") {
-				continue
-			}
-			if next == "end" || next == "after" || next == "else" || next == "catch" || next == "rescue" || strings.Contains(next, "->") {
-				return true
-			}
-			return false
-		}
-		return true
+func uintToString(n uint) string {
+	if n == 0 {
+		return "0"
 	}
-	return false
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
+
+func elixirIsWildcardPattern(pattern string) bool {
+	p := strings.TrimSpace(pattern)
+	if p == "" {
+		return false
+	}
+	if idx := strings.Index(p, " when "); idx >= 0 {
+		p = strings.TrimSpace(p[:idx])
+	}
+	parts := strings.Split(p, ",")
+	if len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		if !elixirWildcardTokenRe.MatchString(strings.TrimSpace(part)) {
+			return false
+		}
+	}
+	return true
 }
 
 func elixirCallFollowedByOk(lines []string, startIdx int) bool {
@@ -477,23 +491,6 @@ func elixirCallFollowedByOk(lines []string, startIdx int) bool {
 		}
 		if strings.HasPrefix(t, "end") {
 			return false
-		}
-	}
-	return false
-}
-
-func elixirInElseClause(lines []string, idx int) bool {
-	if strings.HasPrefix(strings.TrimSpace(lines[idx]), "else ") {
-		return true
-	}
-	start := idx - 4
-	if start < 0 {
-		start = 0
-	}
-	for j := idx - 1; j >= start; j-- {
-		t := strings.TrimSpace(lines[j])
-		if t == "else" || strings.HasPrefix(t, "else ") {
-			return true
 		}
 	}
 	return false

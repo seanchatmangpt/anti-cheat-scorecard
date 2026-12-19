@@ -35,9 +35,11 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
+	"github.com/ossf/scorecard/v5/internal/llmcheat/elixirast"
 )
 
 // patternID and category are the two identifiers this detector self-registers
@@ -103,18 +105,22 @@ var (
 	// test cases passing".
 	allTestsPassRe = regexp.MustCompile(`(?i)all\s+tests?\s+(?:are\s+|is\s+)?pass(?:ing)?`)
 
-	// elixirTagSkipBareRe matches ExUnit's bare `@tag :skip` with no reason
-	// string (`@tag skip: "reason"` carries an explanation and does not match).
-	elixirTagSkipBareRe = regexp.MustCompile(`@tag\s+:skip\b`)
+	// elixirTagSkipBareValRe matches the raw attribute value of ExUnit's bare
+	// `@tag :skip` with no reason string (`@tag skip: "reason"` carries an
+	// explanation and does not match).
+	elixirTagSkipBareValRe = regexp.MustCompile(`(?:^|[\s,]):skip\b`)
 
 	// elixirNoExclusionClaimRe matches a comment claiming zero exclusions.
 	elixirNoExclusionClaimRe = regexp.MustCompile(`(?i)#.*\b(?:no\s+exclusions?|excludes?\s+nothing|nothing\s+excluded|no\s+(?:tests?|tags?)\s+excluded|zero\s+exclusions?)\b`)
 
-	// elixirExUnitExcludeLitRe matches `ExUnit.start/configure(exclude: [:tag, ...])`.
-	elixirExUnitExcludeLitRe = regexp.MustCompile(`\bExUnit\.(?:start|configure)\s*\([^)]*\bexclude\s*:\s*\[\s*:[a-z_]`)
+	// elixirExcludeLitArgRe matches `exclude: [:tag, ...]` in ExUnit.start/configure args.
+	elixirExcludeLitArgRe = regexp.MustCompile(`\bexclude\s*:\s*\[\s*:[a-z_]`)
 
-	// elixirExUnitExcludeVarRe matches `ExUnit.start/configure(exclude: var)`.
-	elixirExUnitExcludeVarRe = regexp.MustCompile(`\bExUnit\.(?:start|configure)\s*\([^)]*\bexclude\s*:\s*([a-z_]\w*)\b`)
+	// elixirExcludeVarArgRe matches `exclude: var` in ExUnit.start/configure args.
+	elixirExcludeVarArgRe = regexp.MustCompile(`\bexclude\s*:\s*([a-z_]\w*)\b`)
+
+	// elixirNonZeroArgRe matches a positive integer exit code argument in System.halt/1.
+	elixirNonZeroArgRe = regexp.MustCompile(`^[1-9]\d*$`)
 
 	// loudSkipEmitRe matches runtime code that emits a LOUD_SKIP marker.
 	loudSkipEmitRe = regexp.MustCompile(`\b(?:IO\.puts|Logger\.\w+|print|console\.\w+|eprintln!|println!|echo)\b.*LOUD_SKIP`)
@@ -142,6 +148,9 @@ const (
 )
 
 func kindForPath(path string) fileKind {
+	if elixirast.IsElixirFile(path) {
+		return fileKindElixir
+	}
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".py":
 		return fileKindPython
@@ -149,8 +158,6 @@ func kindForPath(path string) fileKind {
 		return fileKindRust
 	case ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts":
 		return fileKindJS
-	case ".ex", ".exs":
-		return fileKindElixir
 	case ".sh", ".bash", ".log", ".txt", ".md", ".yml", ".yaml":
 		return fileKindRunner
 	default:
@@ -202,7 +209,8 @@ func (d *detector) Detect(path string, content []byte) []llmcheat.Match {
 		case fileKindJS:
 			found = detectJSSkip(lines, i)
 		case fileKindElixir:
-			found = detectElixirSkip(lines[i])
+			// Handled via elixirast below so comments, @doc/@moduledoc heredocs,
+			// and strings cannot trigger false positives.
 		case fileKindRunner:
 			// Only detectRunnerOKIgnored applies to runner/log/doc files.
 		case fileKindUnsupported:
@@ -242,26 +250,67 @@ func (d *detector) Detect(path string, content []byte) []llmcheat.Match {
 	}
 
 	if kind == fileKindElixir {
-		matches = append(matches, detectElixirNoExclusionContradiction(path, lines)...)
+		elxAST := elixirast.Parse(path, string(content))
+		matches = append(matches, detectElixirTagSkips(path, lines, elxAST)...)
+		matches = append(matches, detectElixirNoExclusionContradiction(path, lines, elxAST)...)
+		matches = append(matches, detectElixirLoudSkipReturningGreen(path, lines, elxAST)...)
+	} else {
+		matches = append(matches, detectLoudSkipReturningGreen(path, kind, lines)...)
 	}
-	matches = append(matches, detectLoudSkipReturningGreen(path, kind, lines)...)
 
 	return matches
 }
 
-// detectElixirSkip looks for ExUnit's bare `@tag :skip` with no reason string.
-func detectElixirSkip(rawLine string) *skipFinding {
-	code := stripPythonComment(rawLine)
-	if !elixirTagSkipBareRe.MatchString(code) {
+// detectElixirTagSkips uses elixirast.AllAttrs(ast, "tag") to find bare
+// ExUnit `@tag :skip` attributes with no reason string, immune to comments,
+// @doc/@moduledoc heredocs, and strings.
+func detectElixirTagSkips(path string, lines []string, ast *elixirast.AST) []llmcheat.Match {
+	if ast == nil {
 		return nil
 	}
-	return &skipFinding{hasReason: false, label: "@tag :skip"}
+	var matches []llmcheat.Match
+	for _, attr := range elixirast.AllAttrs(ast, "tag") {
+		if attr.Span.Line <= 0 || !elixirTagSkipBareValRe.MatchString(strings.TrimSpace(attr.RawValue)) {
+			continue
+		}
+		lineIdx := attr.Span.Line - 1
+		lineNo := uint(attr.Span.Line) //nolint:gosec // parser line numbers are 1-based positive ints
+		var (
+			severity llmcheat.Severity
+			message  string
+		)
+		if lineIdx >= 0 && lineIdx < len(lines) && nearbyClaimsAllTestsPass(lines, lineIdx) {
+			severity = llmcheat.SeverityHigh
+			message = fmt.Sprintf(
+				"%s used with no reason/explanation given, near a comment claiming the tests pass -- "+
+					"the suite is not actually fully passing while this test is silently skipped",
+				"@tag :skip")
+		} else {
+			severity = llmcheat.SeverityMedium
+			message = fmt.Sprintf(
+				"%s used with no reason/explanation given: an unexplained test skip can hide a real "+
+					"gap in coverage behind an apparently-green test run",
+				"@tag :skip")
+		}
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      lineNo,
+			Message:   message,
+			Severity:  severity,
+		})
+	}
+	return matches
 }
 
 // detectElixirNoExclusionContradiction flags test_helper.exs (or any .exs
 // configuring ExUnit) that claims "no exclusion(s)" in a comment while
-// actually setting non-empty exclusion tags.
-func detectElixirNoExclusionContradiction(path string, lines []string) []llmcheat.Match {
+// actually calling ExUnit.start/configure with non-empty exclusion tags.
+func detectElixirNoExclusionContradiction(path string, lines []string, ast *elixirast.AST) []llmcheat.Match {
+	if ast == nil {
+		return nil
+	}
 	claimLine := -1
 	for i, line := range lines {
 		if elixirNoExclusionClaimRe.MatchString(line) {
@@ -273,14 +322,25 @@ func detectElixirNoExclusionContradiction(path string, lines []string) []llmchea
 		return nil
 	}
 
-	for i, line := range lines {
-		code := stripPythonComment(line)
-		if elixirExUnitExcludeLitRe.MatchString(code) {
+	calls := append(
+		elixirast.FindCallsByName(ast, "ExUnit", "start"),
+		elixirast.FindCallsByName(ast, "ExUnit", "configure")...,
+	)
+	sort.SliceStable(calls, func(i, j int) bool {
+		return calls[i].Span.Line < calls[j].Span.Line
+	})
+
+	for _, call := range calls {
+		if call.Span.Line <= 0 {
+			continue
+		}
+		args := strings.Join(call.ArgsRaw, ", ")
+		if elixirExcludeLitArgRe.MatchString(args) {
 			return []llmcheat.Match{{
 				PatternID: patternID,
 				Category:  category,
 				Path:      path,
-				Line:      uint(i + 1), //nolint:gosec // line index bounded by len(lines)
+				Line:      uint(call.Span.Line), //nolint:gosec // parser line numbers are 1-based positive ints
 				Message: fmt.Sprintf(
 					"comment at line %d claims no exclusions, but ExUnit is configured with non-empty exclude tags here",
 					claimLine+1,
@@ -288,14 +348,14 @@ func detectElixirNoExclusionContradiction(path string, lines []string) []llmchea
 				Severity: llmcheat.SeverityHigh,
 			}}
 		}
-		if m := elixirExUnitExcludeVarRe.FindStringSubmatch(code); m != nil {
+		if m := elixirExcludeVarArgRe.FindStringSubmatch(args); m != nil {
 			varName := m[1]
 			if varAssignedNonEmptyAtoms(lines, varName) {
 				return []llmcheat.Match{{
 					PatternID: patternID,
 					Category:  category,
 					Path:      path,
-					Line:      uint(i + 1), //nolint:gosec // line index bounded by len(lines)
+					Line:      uint(call.Span.Line), //nolint:gosec // parser line numbers are 1-based positive ints
 					Message: fmt.Sprintf(
 						"comment at line %d claims no exclusions, but ExUnit excludes non-empty tag list via %q",
 						claimLine+1, varName,
@@ -306,6 +366,73 @@ func detectElixirNoExclusionContradiction(path string, lines []string) []llmchea
 		}
 	}
 	return nil
+}
+
+// detectElixirLoudSkipReturningGreen uses elixirast.AllCalls to find LOUD_SKIP
+// emissions (IO.puts / Logger.*) that either lack non-zero System.halt/raise/
+// flunk enforcement in the parsed AST or are immediately followed by a green
+// return (`:ok`, `System.halt(0)`, etc.).
+func detectElixirLoudSkipReturningGreen(path string, lines []string, ast *elixirast.AST) []llmcheat.Match {
+	if ast == nil {
+		return nil
+	}
+	calls := elixirast.AllCalls(ast)
+	hasFailExit := false
+	for _, call := range calls {
+		switch {
+		case call.Receiver == "System" && call.Name == "halt":
+			if len(call.ArgsRaw) > 0 && elixirNonZeroArgRe.MatchString(strings.TrimSpace(call.ArgsRaw[0])) {
+				hasFailExit = true
+			}
+		case call.Receiver == "" && (call.Name == "raise" || call.Name == "flunk"):
+			hasFailExit = true
+		}
+		if hasFailExit {
+			break
+		}
+	}
+
+	var matches []llmcheat.Match
+	for _, call := range calls {
+		if call.Span.Line <= 0 {
+			continue
+		}
+		if !((call.Receiver == "IO" && call.Name == "puts") || call.Receiver == "Logger") {
+			continue
+		}
+		if !strings.Contains(strings.Join(call.ArgsRaw, ", "), "LOUD_SKIP") {
+			continue
+		}
+
+		immediatelyGreen := false
+		lineIdx := call.Span.Line - 1
+		for k := 0; k <= 3 && lineIdx+k < len(lines); k++ {
+			if greenReturnRe.MatchString(stripPythonComment(lines[lineIdx+k])) {
+				immediatelyGreen = true
+				break
+			}
+		}
+
+		if !hasFailExit || immediatelyGreen {
+			reason := "no non-zero halt/exit/raise/flunk enforcement in file"
+			if immediatelyGreen {
+				reason = "immediately returns green (:ok / exit 0 / true) after emitting LOUD_SKIP"
+			}
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  category,
+				Path:      path,
+				Line:      uint(call.Span.Line), //nolint:gosec // parser line numbers are 1-based positive ints
+				Message: fmt.Sprintf(
+					"LOUD_SKIP emitted while allowing the test run to stay green (%s)",
+					reason,
+				),
+				Severity: llmcheat.SeverityHigh,
+			})
+		}
+	}
+
+	return matches
 }
 
 func varAssignedNonEmptyAtoms(lines []string, varName string) bool {

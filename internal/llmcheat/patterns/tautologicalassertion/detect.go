@@ -35,9 +35,11 @@ import (
 	"bytes"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
+	"github.com/ossf/scorecard/v5/internal/llmcheat/elixirast"
 )
 
 const (
@@ -85,11 +87,10 @@ var (
 	rustPlainIdentRe   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	rustLetBindingRe   = regexp.MustCompile(`^\s*let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[^=]+)?\s*=\s*(.+?)\s*;?\s*$`)
 
-	// elixirAssertTrueRe and elixirRefuteFalseRe match Elixir's bare
-	// `assert true` / `refute false` tautologies (optionally followed by a
-	// `, "message"` clause or `#` comment).
-	elixirAssertTrueRe  = regexp.MustCompile(`\bassert\s+true\s*(?:,|#|$)`)
-	elixirRefuteFalseRe = regexp.MustCompile(`\brefute\s+false\s*(?:,|#|$)`)
+	// elixirSelfEqArgRe and elixirMatchErrCallRe inspect normalized Elixir
+	// assert/refute call arguments extracted via elixirast.
+	elixirSelfEqArgRe    = regexp.MustCompile(`^\s*(\S+?)\s*==\s*(\S+?)\s*$`)
+	elixirMatchErrCallRe = regexp.MustCompile(`^match\?\s*\(\s*\{\s*:error\b`)
 
 	// pyTernaryKeyGuardRe catches Python ternary comparisons that branch on
 	// `"key" (not) in d` (e.g. `weakened == (canonical_shapes if "pack" not in m else canonical_pack)`),
@@ -125,6 +126,7 @@ func (detector) Category() string { return patternCategory }
 func (detector) Detect(path string, content []byte) []llmcheat.Match {
 	var matches []llmcheat.Match
 	var lines []string
+	isElixir := elixirast.IsElixirFile(path)
 
 	scanner := bufio.NewScanner(bytes.NewReader(content))
 	// Source lines can be long (e.g. a wrapped assertion message); raise
@@ -138,6 +140,10 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		lineNum++
 		line := scanner.Text()
 		lines = append(lines, line)
+
+		if isElixir {
+			continue
+		}
 
 		msg, ok := tautologyMessage(line)
 		if !ok {
@@ -154,8 +160,12 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		})
 	}
 
+	if isElixir {
+		matches = append(matches, detectElixirTautologies(path, content)...)
+	} else {
+		matches = append(matches, detectElixirNegativeOnlyRefute(path, lines)...)
+	}
 	matches = append(matches, detectPyKeyGuardMismatch(path, lines)...)
-	matches = append(matches, detectElixirNegativeOnlyRefute(path, lines)...)
 	matches = append(matches, detectRustBareIsOk(path, lines)...)
 
 	return matches
@@ -178,16 +188,6 @@ func tautologyMessage(line string) (string, bool) {
 	case pyAssertTrueRe.MatchString(line):
 		return fmt.Sprintf(
 			"bare `assert True` can never fail regardless of code behavior: %s",
-			trimmed,
-		), true
-	case elixirAssertTrueRe.MatchString(line):
-		return fmt.Sprintf(
-			"bare `assert true` can never fail regardless of code behavior: %s",
-			trimmed,
-		), true
-	case elixirRefuteFalseRe.MatchString(line):
-		return fmt.Sprintf(
-			"bare `refute false` can never fail regardless of code behavior: %s",
 			trimmed,
 		), true
 	case jestExpectTrueRe.MatchString(line):
@@ -280,12 +280,181 @@ func detectPyKeyGuardMismatch(path string, lines []string) []llmcheat.Match {
 	return matches
 }
 
-// detectElixirNegativeOnlyRefute flags an Elixir test block (or bare snippet
-// without a `test ... do` wrapper) whose only assertion is a negative
+// detectElixirTautologies inspects Elixir files solely through elixirast so
+// comments, @doc/@moduledoc heredocs, and strings cannot trigger false positives.
+// It detects bare `assert true` / `assert(true)`, `refute false`, self-equality
+// assertions (`assert :ok == :ok`, `assert x == x`), and negative-only
+// `refute match?({:error, ...}, ...)` without a positive assertion.
+func detectElixirTautologies(path string, content []byte) []llmcheat.Match {
+	ast := elixirast.Parse(path, string(content))
+	if ast == nil {
+		return nil
+	}
+
+	assertCalls := elixirast.FindCallsByName(ast, "", "assert")
+	refuteCalls := elixirast.FindCallsByName(ast, "", "refute")
+
+	var matches []llmcheat.Match
+	var posAsserts []elixirast.Call
+	var negRefutes []elixirast.Call
+
+	for _, call := range assertCalls {
+		if call.Span.Line <= 0 {
+			continue
+		}
+		joined := strings.TrimSpace(strings.Join(call.ArgsRaw, ", "))
+		first := firstNormalizedElixirArg(call)
+		lineNo := uint(call.Span.Line) //nolint:gosec // parser line numbers are 1-based positive ints
+
+		if first == "true" {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      lineNo,
+				Message:   fmt.Sprintf("bare `assert true` can never fail regardless of code behavior: assert %s", joined),
+				Severity:  llmcheat.SeverityHigh,
+			})
+			continue
+		}
+		if m := elixirSelfEqArgRe.FindStringSubmatch(first); m != nil {
+			if lhs, rhs := normalizeExpr(m[1]), normalizeExpr(m[2]); lhs != "" && lhs == rhs {
+				matches = append(matches, llmcheat.Match{
+					PatternID: patternID,
+					Category:  patternCategory,
+					Path:      path,
+					Line:      lineNo,
+					Message:   fmt.Sprintf("assertion compares %q to itself and can never fail: assert %s", lhs, joined),
+					Severity:  llmcheat.SeverityHigh,
+				})
+				continue
+			}
+		}
+		if !elixirMatchErrCallRe.MatchString(joined) {
+			posAsserts = append(posAsserts, call)
+		}
+	}
+
+	for _, call := range refuteCalls {
+		if call.Span.Line <= 0 {
+			continue
+		}
+		joined := strings.TrimSpace(strings.Join(call.ArgsRaw, ", "))
+		first := firstNormalizedElixirArg(call)
+		lineNo := uint(call.Span.Line) //nolint:gosec // parser line numbers are 1-based positive ints
+
+		if first == "false" {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      lineNo,
+				Message:   fmt.Sprintf("bare `refute false` can never fail regardless of code behavior: refute %s", joined),
+				Severity:  llmcheat.SeverityHigh,
+			})
+			continue
+		}
+		if elixirMatchErrCallRe.MatchString(joined) {
+			negRefutes = append(negRefutes, call)
+		}
+	}
+
+	if len(negRefutes) > 0 {
+		var validTests []elixirast.Call
+		for _, tc := range elixirast.FindCallsByName(ast, "", "test") {
+			if tc.HasDoBlock && tc.Span.EndByte > tc.Span.StartByte {
+				validTests = append(validTests, tc)
+			}
+		}
+		if len(validTests) > 0 {
+			for _, tc := range validTests {
+				var firstNeg *elixirast.Call
+				for i := range negRefutes {
+					if elixirCallWithin(negRefutes[i], tc) {
+						firstNeg = &negRefutes[i]
+						break
+					}
+				}
+				if firstNeg == nil {
+					continue
+				}
+				hasPos := false
+				for _, pa := range posAsserts {
+					if elixirCallWithin(pa, tc) {
+						hasPos = true
+						break
+					}
+				}
+				if !hasPos {
+					matches = append(matches, llmcheat.Match{
+						PatternID: patternID,
+						Category:  patternCategory,
+						Path:      path,
+						Line:      uint(firstNeg.Span.Line), //nolint:gosec // parser line numbers are 1-based positive ints
+						Message:   "negative-only `refute match?({:error, ...}, ...)` used as sole proof with no positive assertion in the test block",
+						Severity:  llmcheat.SeverityMedium,
+					})
+				}
+			}
+		} else if len(posAsserts) == 0 {
+			matches = append(matches, llmcheat.Match{
+				PatternID: patternID,
+				Category:  patternCategory,
+				Path:      path,
+				Line:      uint(negRefutes[0].Span.Line), //nolint:gosec // parser line numbers are 1-based positive ints
+				Message:   "negative-only `refute match?({:error, ...}, ...)` used as sole proof with no positive assertion",
+				Severity:  llmcheat.SeverityMedium,
+			})
+		}
+	}
+
+	sort.SliceStable(matches, func(i, j int) bool {
+		return matches[i].Line < matches[j].Line
+	})
+	return matches
+}
+
+func firstNormalizedElixirArg(call elixirast.Call) string {
+	if len(call.ArgsRaw) == 0 {
+		return ""
+	}
+	arg := strings.TrimSpace(call.ArgsRaw[0])
+	for len(arg) >= 2 && arg[0] == '(' && arg[len(arg)-1] == ')' {
+		depth := 0
+		wrapsAll := true
+		for i := 0; i < len(arg)-1; i++ {
+			switch arg[i] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 {
+					wrapsAll = false
+				}
+			}
+			if !wrapsAll {
+				break
+			}
+		}
+		if !wrapsAll {
+			break
+		}
+		arg = strings.TrimSpace(arg[1 : len(arg)-1])
+	}
+	return arg
+}
+
+func elixirCallWithin(inner, outer elixirast.Call) bool {
+	return outer.Span.EndByte > outer.Span.StartByte &&
+		inner.Span.StartByte >= outer.Span.StartByte &&
+		inner.Span.EndByte <= outer.Span.EndByte
+}
+
+// detectElixirNegativeOnlyRefute flags a non-.ex/.exs snippet without a
+// `test ... do` wrapper whose only assertion is a negative
 // `refute match?({:error, ...}, ...)` check with no positive `assert`.
 func detectElixirNegativeOnlyRefute(path string, lines []string) []llmcheat.Match {
-	if !strings.HasSuffix(path, ".ex") && !strings.HasSuffix(path, ".exs") &&
-		!containsLineMatching(lines, elixirRefuteMatchErrorRe) {
+	if !containsLineMatching(lines, elixirRefuteMatchErrorRe) {
 		return nil
 	}
 
@@ -386,7 +555,6 @@ func findSoleNegativeRefute(lines []string, start, end int) int {
 			refuteLine = i
 		}
 		if elixirPositiveAssertRe.MatchString(trimmed) &&
-			!elixirAssertTrueRe.MatchString(trimmed) &&
 			!elixirAssertMatchErrRe.MatchString(window) {
 			hasPositiveAssert = true
 		}

@@ -44,6 +44,7 @@ import (
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
+	"github.com/ossf/scorecard/v5/internal/llmcheat/elixirast"
 )
 
 const (
@@ -116,17 +117,12 @@ var (
 	// Codec.refuse/2 directly as the expression under test (self-echo).
 	elixirCodecRefuseAssertRe = regexp.MustCompile(`\bassert\b[^=\n]*=\s*(?:[A-Z]\w*\.)*Codec\.refuse\s*\(|\bassert\s+match\?\s*\([^,]+,\s*(?:[A-Z]\w*\.)*Codec\.refuse\s*\(`)
 
-	// Elixir function definitions and verifier helpers.
-	elixirDefRe          = regexp.MustCompile(`^\s*defp?\s+([a-z_]\w*[!?]?)\s*\(([^)]*)\)`)
-	elixirInlineDoRe     = regexp.MustCompile(`,\s*do:\s*(.+)$`)
+	// Elixir verifier semantic helpers.
 	elixirLiteralOkRe    = regexp.MustCompile(`^(?:true|:ok|\{:ok\s*,\s*[a-z_]\w*\})$`)
 	elixirBranchRe       = regexp.MustCompile(`\b(if|unless|case|cond|with|when)\b`)
 	elixirReceiptParamRe = regexp.MustCompile(`\b(chain|receipt|claim|envelope|evidence|attestation)\b`)
 	elixirHashRefRe      = regexp.MustCompile(`\b(hash|digest|parent_hash|artifact_hash)\b`)
 	elixirRequiredFields = regexp.MustCompile(`\b(phase|standing|subject|subject_id)\b`)
-	elixirDoTokenRe      = regexp.MustCompile(`\bdo\b`)
-	elixirFnTokenRe      = regexp.MustCompile(`\bfn\b`)
-	elixirEndTokenRe     = regexp.MustCompile(`\bend\b`)
 
 	// gateFailureLiteralRe catches source code emitting a gate/bench/court
 	// failure verdict string without exiting non-zero or panicking nearby.
@@ -234,8 +230,9 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 		})
 	}
 
-	matches = append(matches, detectGateAndOracleChecks(path, content, lines)...)
-	matches = append(matches, detectElixirVerifiers(path, content, lines)...)
+	isElixir := elixirast.IsElixirFile(path)
+	matches = append(matches, detectGateAndOracleChecks(path, content, lines, isElixir)...)
+	matches = append(matches, detectElixirVerifiers(path, content, isElixir)...)
 	matches = append(matches, detectGateFailureWithoutExit(path, lines)...)
 	matches = append(matches, detectWarmCacheFreshKey(path, lines)...)
 
@@ -387,7 +384,10 @@ func detectWarmCacheFreshKey(path string, lines []string) []llmcheat.Match {
 // detectGateAndOracleChecks scans lines for anti-vacuity zero-fire assertions,
 // unguarded Python empty-subset gate passes, semantic-blind whitespace
 // stripping in diff/replay gates, and Elixir Codec.refuse/2 self-echo asserts.
-func detectGateAndOracleChecks(path string, content []byte, lines []string) []llmcheat.Match {
+// For admitted Elixir files (isElixir == true), anti-vacuity and Codec.refuse
+// assertions are evaluated over the parsed elixirast instead of raw lines so
+// comments, @doc/@moduledoc heredocs, and strings cannot trigger false positives.
+func detectGateAndOracleChecks(path string, content []byte, lines []string, isElixir bool) []llmcheat.Match {
 	var matches []llmcheat.Match
 	pythonish := isPythonish(path, content)
 	pathHasGateCtx := wsGateContextRe.MatchString(path)
@@ -400,7 +400,7 @@ func detectGateAndOracleChecks(path string, content []byte, lines []string) []ll
 		code := stripInlineComment(raw)
 		lineNo := uint(i + 1)
 
-		if antiVacuityZeroFireRe.MatchString(code) {
+		if !isElixir && antiVacuityZeroFireRe.MatchString(code) {
 			matches = append(matches, llmcheat.Match{
 				PatternID: patternID,
 				Category:  patternCategory,
@@ -459,7 +459,7 @@ func detectGateAndOracleChecks(path string, content []byte, lines []string) []ll
 			})
 		}
 
-		if elixirCodecRefuseAssertRe.MatchString(code) {
+		if !isElixir && elixirCodecRefuseAssertRe.MatchString(code) {
 			matches = append(matches, llmcheat.Match{
 				PatternID: patternID,
 				Category:  patternCategory,
@@ -477,79 +477,116 @@ func detectGateAndOracleChecks(path string, content []byte, lines []string) []ll
 	return matches
 }
 
-// detectElixirVerifiers catches Elixir verifier functions that either
+// detectElixirVerifiers uses elixirast (comment-, @doc-, @moduledoc-, string-,
+// and heredoc-immune) to catch Elixir verifier functions that either
 // unconditionally return a success literal or verify a hash/digest on a
-// chain/receipt/claim/envelope/evidence without checking phase/standing/subject.
-func detectElixirVerifiers(path string, content []byte, lines []string) []llmcheat.Match {
-	ext := strings.ToLower(filepath.Ext(path))
-	if ext != ".ex" && ext != ".exs" && !strings.Contains(string(content), "defmodule ") {
+// chain/receipt/claim/envelope/evidence without checking phase/standing/subject,
+// as well as Elixir anti-vacuity and Codec.refuse/2 self-echo assertions.
+func detectElixirVerifiers(path string, content []byte, isElixir bool) []llmcheat.Match {
+	src := string(content)
+	if !isElixir && !strings.Contains(src, "defmodule ") {
+		return nil
+	}
+
+	ast := elixirast.Parse(path, src)
+	if ast == nil {
 		return nil
 	}
 
 	var matches []llmcheat.Match
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "#") {
+	for _, fn := range elixirast.AllFuncs(ast) {
+		if !isVerifierName(fn.Name) || fn.Span.Line <= 0 {
 			continue
 		}
-		m := elixirDefRe.FindStringSubmatch(line)
-		if m == nil {
-			continue
-		}
-		name, params := m[1], m[2]
-		if !isVerifierName(name) {
-			continue
-		}
+		params := strings.TrimSpace(strings.Join(fn.ArgsRaw, ", "))
 		// Skip wildcard fallback refusal clauses like `def verify(_), do: ...`.
-		if strings.TrimSpace(params) == "_" {
+		if params == "_" {
 			continue
 		}
 
-		var bodyText string
-		if im := elixirInlineDoRe.FindStringSubmatch(line); im != nil {
-			bodyText = strings.TrimSpace(im[1])
-		} else {
-			var found bool
-			bodyText, found = extractElixirBody(lines, i)
-			if !found {
-				continue
-			}
-		}
+		stmts := statementsOf(fn.BodyText)
+		codeText := strings.Join(stmts, "\n")
+		lineNo := uint(fn.Span.Line) //nolint:gosec // parser line numbers are 1-based positive ints
 
-		stmts := statementsOf(bodyText)
-		if len(stmts) == 1 && !elixirBranchRe.MatchString(bodyText) && !hasComparison(bodyText) && elixirLiteralOkRe.MatchString(stmts[0]) {
+		if len(stmts) == 1 && !elixirBranchRe.MatchString(codeText) && !hasComparison(codeText) && elixirLiteralOkRe.MatchString(stmts[0]) {
 			matches = append(matches, llmcheat.Match{
 				PatternID: patternID,
 				Category:  patternCategory,
 				Path:      path,
-				Line:      uint(i + 1),
+				Line:      lineNo,
 				Message: fmt.Sprintf(
 					"verifier-shaped Elixir function %q has no branch or comparison and unconditionally returns %q — it structurally cannot fail",
-					name, stmts[0],
+					fn.Name, stmts[0],
 				),
 				Severity: llmcheat.SeverityHigh,
 			})
 			continue
 		}
 
-		if name == "verify" && elixirReceiptParamRe.MatchString(params) &&
-			elixirHashRefRe.MatchString(bodyText) &&
-			!elixirRequiredFields.MatchString(bodyText) {
+		if fn.Name == "verify" && elixirReceiptParamRe.MatchString(params) &&
+			elixirHashRefRe.MatchString(codeText) &&
+			!elixirRequiredFields.MatchString(codeText) {
 			matches = append(matches, llmcheat.Match{
 				PatternID: patternID,
 				Category:  patternCategory,
 				Path:      path,
-				Line:      uint(i + 1),
+				Line:      lineNo,
 				Message: fmt.Sprintf(
 					"Elixir verify function checks hash/digest on %q without validating phase, standing, or subject binding",
-					strings.TrimSpace(params),
+					params,
 				),
 				Severity: llmcheat.SeverityMedium,
 			})
 		}
 	}
 
+	if isElixir {
+		for _, call := range elixirast.FindCallsByName(ast, "", "assert") {
+			if call.Span.Line <= 0 {
+				continue
+			}
+			stmt := formatElixirAssertCall(call)
+			lineNo := uint(call.Span.Line) //nolint:gosec // parser line numbers are 1-based positive ints
+
+			if antiVacuityZeroFireRe.MatchString(stmt) {
+				matches = append(matches, llmcheat.Match{
+					PatternID: patternID,
+					Category:  patternCategory,
+					Path:      path,
+					Line:      lineNo,
+					Message: fmt.Sprintf(
+						"anti-vacuity assertion allows zero fires and can pass vacuously without firing: %s",
+						stmt,
+					),
+					Severity: llmcheat.SeverityHigh,
+				})
+			}
+
+			if elixirCodecRefuseAssertRe.MatchString(stmt) {
+				matches = append(matches, llmcheat.Match{
+					PatternID: patternID,
+					Category:  patternCategory,
+					Path:      path,
+					Line:      lineNo,
+					Message: fmt.Sprintf(
+						"self-echo assertion calls Codec.refuse/2 directly instead of exercising the system under test: %s",
+						stmt,
+					),
+					Severity: llmcheat.SeverityHigh,
+				})
+			}
+		}
+	}
+
 	return matches
+}
+
+func formatElixirAssertCall(call elixirast.Call) string {
+	args := strings.TrimSpace(strings.Join(call.ArgsRaw, ", "))
+	if args == "" {
+		return "assert"
+	}
+	return "assert " + args
 }
 
 func isPythonish(path string, content []byte) bool {
@@ -629,34 +666,6 @@ func stripInlineComment(line string) string {
 		}
 	}
 	return line
-}
-
-func extractElixirBody(lines []string, defLineIdx int) (body string, found bool) {
-	depth := 0
-	bodyStart := -1
-	for i := defLineIdx; i < len(lines); i++ {
-		raw := lines[i]
-		trimmed := strings.TrimSpace(raw)
-		if strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		code := stripInlineComment(raw)
-		// Strip keyword `do:` before counting block `do` tokens.
-		cleaned := strings.ReplaceAll(code, "do:", "   ")
-		opens := len(elixirDoTokenRe.FindAllStringIndex(cleaned, -1)) + len(elixirFnTokenRe.FindAllStringIndex(cleaned, -1))
-		closes := len(elixirEndTokenRe.FindAllStringIndex(cleaned, -1))
-		if bodyStart == -1 && opens > 0 {
-			bodyStart = i + 1
-		}
-		depth += opens - closes
-		if bodyStart != -1 && depth <= 0 {
-			if i <= bodyStart {
-				return "", true
-			}
-			return strings.Join(lines[bodyStart:i], "\n"), true
-		}
-	}
-	return "", false
 }
 
 // matchFuncDef tries each known function-definition shape against line and

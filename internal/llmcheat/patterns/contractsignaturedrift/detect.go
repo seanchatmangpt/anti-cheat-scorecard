@@ -46,6 +46,7 @@ import (
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
+	"github.com/ossf/scorecard/v5/internal/llmcheat/elixirast"
 )
 
 const (
@@ -106,13 +107,25 @@ type documentedParam struct {
 	lineNo uint
 }
 
-// Detect scans Python files for docstring-vs-signature drift and Rust files
-// for discarded parsed secondary values in validation/check functions.
+// Detect scans Python files for docstring-vs-signature drift, Rust files
+// for discarded parsed secondary values in validation/check functions, and
+// Elixir files for available?/0 omitting apply(Mod, ...) modules and
+// verify_*/validate_* nil-skips.
 func (detector) Detect(path string, content []byte) []llmcheat.Match {
-	if strings.EqualFold(filepath.Ext(path), ".rs") {
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext == ".rs" {
 		return detectRust(path, content)
 	}
-	if !strings.EqualFold(filepath.Ext(path), ".py") {
+	if elixirast.IsElixirFile(path) {
+		if ext == ".exs" {
+			slashed := "/" + strings.ToLower(filepath.ToSlash(path))
+			if strings.Contains(slashed, "/test/") || strings.HasSuffix(slashed, "_test.exs") {
+				return nil
+			}
+		}
+		return detectElixir(path, content)
+	}
+	if ext != ".py" {
 		return nil
 	}
 
@@ -583,6 +596,179 @@ func findRustMatching(src []byte, openIdx int, openB, closeB byte) int {
 		}
 	}
 	return -1
+}
+
+var (
+	elixirModuleAliasRe   = regexp.MustCompile(`^[A-Z][A-Za-z0-9_.]*$`)
+	elixirVerifyFnNameRe  = regexp.MustCompile(`^(?:verify|validate)_`)
+	elixirNilArgPatternRe = regexp.MustCompile(`^(?:nil|\{\s*nil\s*,\s*_\s*\})$`)
+)
+
+// detectElixir uses elixirast (comment-, @doc-, @moduledoc-, string-, and
+// heredoc-immune) to flag:
+//  1. Modules defining `available?/0` that omit a module alias dynamically
+//     dispatched via `apply(Mod, ...)`.
+//  2. `verify_*` / `validate_*` functions that silently skip verification
+//     on `nil` inputs.
+func detectElixir(path string, content []byte) []llmcheat.Match {
+	ast := elixirast.Parse(path, string(content))
+	if ast == nil {
+		return nil
+	}
+	var matches []llmcheat.Match
+	seenLine := make(map[string]bool)
+	emit := func(key string, line uint, msg string) {
+		if line == 0 {
+			line = 1
+		}
+		if seenLine[key] {
+			return
+		}
+		seenLine[key] = true
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      line,
+			Message:   msg,
+			Severity:  llmcheat.SeverityHigh,
+		})
+	}
+
+	// Collect all clauses once via AllClauses + module/top-level lists (deduplicated).
+	type clauseKey struct {
+		startByte int
+		line      int
+		pattern   string
+	}
+	seenClause := make(map[clauseKey]bool)
+	var allClauses []elixirast.Clause
+	addClause := func(cl elixirast.Clause) {
+		k := clauseKey{startByte: cl.Span.StartByte, line: cl.Span.Line, pattern: cl.Pattern}
+		if seenClause[k] {
+			return
+		}
+		seenClause[k] = true
+		allClauses = append(allClauses, cl)
+	}
+	for _, cl := range elixirast.AllClauses(ast, "case") {
+		addClause(cl)
+	}
+	for _, cl := range ast.TopLevelClauses {
+		addClause(cl)
+	}
+
+	// 1. `available?/0` omitting `apply(Mod, ...)` module targets.
+	for _, mod := range elixirast.AllModules(ast) {
+		for _, cl := range mod.Clauses {
+			addClause(cl)
+		}
+
+		var availFn *elixirast.FuncDef
+		var applyTargets []struct {
+			name string
+			line uint
+		}
+		seenTarget := make(map[string]bool)
+
+		recordCall := func(call elixirast.Call) {
+			if call.Name != "apply" || (call.Receiver != "" && call.Receiver != "Kernel") {
+				return
+			}
+			if len(call.ArgsRaw) < 2 {
+				return
+			}
+			target := strings.TrimSpace(call.ArgsRaw[0])
+			if !elixirModuleAliasRe.MatchString(target) || seenTarget[target] {
+				return
+			}
+			seenTarget[target] = true
+			applyTargets = append(applyTargets, struct {
+				name string
+				line uint
+			}{name: target, line: elixirSpanLine(call.Span)})
+		}
+
+		for _, call := range mod.Calls {
+			recordCall(call)
+		}
+		for i := range mod.Funcs {
+			fn := &mod.Funcs[i]
+			if fn.Name == "available?" && fn.Arity == 0 && availFn == nil {
+				availFn = fn
+			}
+			for _, call := range fn.Calls {
+				recordCall(call)
+			}
+		}
+
+		if availFn == nil || len(applyTargets) == 0 {
+			continue
+		}
+		for _, t := range applyTargets {
+			if elixirMentionsModule(availFn.BodyText, t.name) {
+				continue
+			}
+			line := elixirSpanLine(availFn.Span)
+			emit("avail:"+mod.Name+":"+t.name, line, fmt.Sprintf(
+				"module %q defines available?/0 without checking dynamically dispatched module %q used in apply(%s, ...)",
+				mod.Name, t.name, t.name,
+			))
+		}
+	}
+
+	// 2. `verify_*` / `validate_*` functions silently skipping verification on `nil`.
+	for _, fn := range elixirast.AllFuncs(ast) {
+		if !elixirVerifyFnNameRe.MatchString(fn.Name) {
+			continue
+		}
+		for _, arg := range fn.ArgsRaw {
+			if elixirNilArgPatternRe.MatchString(strings.TrimSpace(arg)) && elixirast.IsSilentSwallowBody(fn.BodyText) {
+				line := elixirSpanLine(fn.Span)
+				emit("verify-arg:"+fn.Name+":"+fmt.Sprint(line), line, fmt.Sprintf(
+					"function %q silently skips verification when input is nil instead of failing closed",
+					fn.Name,
+				))
+				break
+			}
+		}
+		for _, cl := range allClauses {
+			if !elixirClauseInFunc(cl.Span, fn.Span) {
+				continue
+			}
+			if elixirNilArgPatternRe.MatchString(strings.TrimSpace(cl.Pattern)) && elixirast.IsSilentSwallowBody(cl.BodyText) {
+				line := elixirSpanLine(cl.Span)
+				emit("verify-clause:"+fn.Name+":"+fmt.Sprint(line), line, fmt.Sprintf(
+					"function %q silently skips verification when input is nil instead of failing closed",
+					fn.Name,
+				))
+			}
+		}
+	}
+
+	return matches
+}
+
+func elixirSpanLine(sp elixirast.Span) uint {
+	if sp.Line > 0 {
+		return uint(sp.Line)
+	}
+	return 1
+}
+
+func elixirClauseInFunc(cl, fn elixirast.Span) bool {
+	if fn.EndByte > fn.StartByte && cl.EndByte >= cl.StartByte && cl.StartByte > 0 {
+		return cl.StartByte >= fn.StartByte && cl.EndByte <= fn.EndByte
+	}
+	if fn.Line > 0 && cl.Line > 0 {
+		return cl.Line >= fn.Line
+	}
+	return false
+}
+
+func elixirMentionsModule(body, modName string) bool {
+	re := regexp.MustCompile(`(?:^|[^A-Za-z0-9_.])` + regexp.QuoteMeta(modName) + `(?:[^A-Za-z0-9_.]|$)`)
+	return re.MatchString(body)
 }
 
 func stripRustCommentsPreserveNewlines(src []byte) []byte {

@@ -45,9 +45,11 @@ import (
 	"bytes"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
+	"github.com/ossf/scorecard/v5/internal/llmcheat/elixirast"
 )
 
 const (
@@ -110,16 +112,16 @@ var pyEmptyInitRe = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:set\(
 // fluent/sentinel string instead of failing closed on a missing field.
 var pyUnknownSentinelReturnRe = regexp.MustCompile(`^\s*return\s+["']UNKNOWN_[A-Z0-9_]+["']\s*(?:#.*)?$`)
 
-// Elixir fail-open authority/verification/lease/store/timezone fallback regexes.
+// Elixir fail-open authority/verification/lease/store/timezone fallback matchers.
 var (
-	elixirFailOpenBoolDefaultRe = regexp.MustCompile(`\b(?:Map|Keyword)\.get\(\s*[^,\n]+,\s*:(?:odrl_[a-z0-9_]+|[a-z0-9_]*(?:valid|authorized|allowed|verified|authenticated|trusted|delegation_active|lease_valid|admitted|approved|signed|sealed)[a-z0-9_]*)\s*,\s*true\s*\)`)
-	elixirAdmitMaskDefaultRe    = regexp.MustCompile(`\b(?:Map|Keyword)\.get\(\s*[^,\n]+,\s*:[a-z0-9_]*(?:admissibility_mask|admit_mask|capability_mask|permission_mask|policy_mask)\s*,\s*(?:@[a-z0-9_]+|0x[0-9a-fA-F]+|[1-9][0-9]*)\s*\)`)
-	elixirEtsStoreDefaultRe     = regexp.MustCompile(`\b(?:Map|Keyword)\.(?:get|put_new)\(\s*[^,\n]+,\s*:store_module\s*,\s*(?:[A-Za-z0-9_.]*\.)?Ets\s*\)`)
-	elixirVerifyFuncDefRe       = regexp.MustCompile(`\bdefp?\s+(?:verify|validate)_[a-z0-9_]*\b`)
-	elixirVerifyNilOkRe         = regexp.MustCompile(`\{\s*nil\s*,\s*_\s*\}\s*->\s*:ok\b`)
-	elixirVerifyNilArrowRe      = regexp.MustCompile(`\{\s*nil\s*,\s*_\s*\}\s*->\s*$`)
-	elixirShiftZoneCallRe       = regexp.MustCompile(`\bDateTime\.shift_zone\(`)
-	elixirErrorFallbackVarRe    = regexp.MustCompile(`\{\s*:error\s*,\s*_[^}]*\}\s*->\s*[a-z_][a-z0-9_]*\s*$`)
+	elixirFailOpenBoolKeyRe   = regexp.MustCompile(`^:(?:odrl_[a-z0-9_]+|[a-z0-9_]*(?:valid|authorized|allowed|verified|authenticated|trusted|delegation_active|lease_valid|admitted|approved|signed|sealed)[a-z0-9_]*)$`)
+	elixirAdmitMaskKeyRe      = regexp.MustCompile(`^:[a-z0-9_]*(?:admissibility_mask|admit_mask|capability_mask|permission_mask|policy_mask)$`)
+	elixirNonZeroMaskValRe    = regexp.MustCompile(`^(?:@[a-z0-9_]+|0x[0-9a-fA-F]+|[1-9][0-9]*)$`)
+	elixirEtsStoreValRe       = regexp.MustCompile(`^(?:[A-Za-z0-9_.]*\.)?Ets$`)
+	elixirVerifyFuncNameRe    = regexp.MustCompile(`^(?:verify|validate)_`)
+	elixirVerifyNilPatternRe  = regexp.MustCompile(`^\{\s*nil\s*,\s*_\s*\}$`)
+	elixirErrorTuplePatternRe = regexp.MustCompile(`^\{\s*:error\s*,\s*_[^}]*\}$`)
+	elixirBareVarBodyRe       = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 )
 
 // goIfErrRe matches a Go `if err != nil {` guard. The match's end index is
@@ -486,115 +488,161 @@ func pyFallsThroughToEmptyReturn(lines []string, exceptIdx, exceptEndIdx, except
 
 // detectElixir flags fail-open authority/lease/crypto/admissibility defaults,
 // non-persistent ETS store defaults, silent verification skips, and timezone
-// shift error fallbacks that return the unshifted DateTime.
+// shift error fallbacks that return the unshifted DateTime, using elixirast so
+// comments, @doc/@moduledoc, strings, and heredocs are ignored.
 func detectElixir(path string, content []byte) []llmcheat.Match {
-	lines := splitLines(content)
+	ast := elixirast.Parse(path, string(content))
+	if ast == nil {
+		return nil
+	}
 	var matches []llmcheat.Match
-	inDoc := false
-	inVerifyFn := false
 
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.Count(trimmed, `"""`)%2 == 1 {
-			inDoc = !inDoc
-			continue
+	// 1–3. Map/Keyword.get and put_new fail-open/admissibility/store_module defaults.
+	checkGetCall := func(call elixirast.Call, allowFailOpen bool) {
+		if len(call.ArgsRaw) < 3 {
+			return
 		}
-		if inDoc || strings.HasPrefix(trimmed, "#") || trimmed == "" {
-			continue
-		}
+		key := strings.TrimSpace(call.ArgsRaw[1])
+		defVal := strings.TrimSpace(call.ArgsRaw[2])
+		line := elixirSpanLine(call.Span)
 
-		if elixirVerifyFuncDefRe.MatchString(line) {
-			inVerifyFn = true
-		} else if strings.HasPrefix(trimmed, "def ") || strings.HasPrefix(trimmed, "defp ") {
-			inVerifyFn = false
-		}
-
-		if elixirFailOpenBoolDefaultRe.MatchString(line) {
+		if allowFailOpen && elixirFailOpenBoolKeyRe.MatchString(key) && defVal == "true" {
 			matches = append(matches, llmcheat.Match{
 				PatternID: patternID,
 				Category:  patternCategory,
 				Path:      path,
-				Line:      uint(i + 1),
+				Line:      line,
 				Message:   "fail-open boolean default `true` on authority/lease/verification key masks missing or unverified evidence",
 				Severity:  llmcheat.SeverityHigh,
 			})
 		}
-
-		if elixirAdmitMaskDefaultRe.MatchString(line) {
+		if allowFailOpen && elixirAdmitMaskKeyRe.MatchString(key) && elixirNonZeroMaskValRe.MatchString(defVal) {
 			matches = append(matches, llmcheat.Match{
 				PatternID: patternID,
 				Category:  patternCategory,
 				Path:      path,
-				Line:      uint(i + 1),
+				Line:      line,
 				Message:   "silent non-zero default on admissibility/permission mask grants access when the field is omitted",
 				Severity:  llmcheat.SeverityHigh,
 			})
 		}
-
-		if elixirEtsStoreDefaultRe.MatchString(line) {
+		if key == ":store_module" && elixirEtsStoreValRe.MatchString(defVal) {
 			matches = append(matches, llmcheat.Match{
 				PatternID: patternID,
 				Category:  patternCategory,
 				Path:      path,
-				Line:      uint(i + 1),
+				Line:      line,
 				Message:   "silent fallback to non-persistent Store.Ets masks missing :store_module configuration",
 				Severity:  llmcheat.SeverityHigh,
 			})
 		}
+	}
 
-		if inVerifyFn {
-			if elixirVerifyNilOkRe.MatchString(line) {
-				matches = append(matches, llmcheat.Match{
-					PatternID: patternID,
-					Category:  patternCategory,
-					Path:      path,
-					Line:      uint(i + 1),
-					Message:   "verification function silently returns :ok when verification inputs are nil instead of failing closed",
-					Severity:  llmcheat.SeverityHigh,
-				})
-			} else if elixirVerifyNilArrowRe.MatchString(trimmed) && nextCodeLineIs(lines, i, ":ok") {
-				matches = append(matches, llmcheat.Match{
-					PatternID: patternID,
-					Category:  patternCategory,
-					Path:      path,
-					Line:      uint(i + 1),
-					Message:   "verification function silently returns :ok when verification inputs are nil instead of failing closed",
-					Severity:  llmcheat.SeverityHigh,
-				})
-			}
+	for _, call := range elixirast.FindCallsByName(ast, "Map", "get") {
+		checkGetCall(call, true)
+	}
+	for _, call := range elixirast.FindCallsByName(ast, "Keyword", "get") {
+		checkGetCall(call, true)
+	}
+	for _, call := range elixirast.FindCallsByName(ast, "Map", "put_new") {
+		checkGetCall(call, false)
+	}
+	for _, call := range elixirast.FindCallsByName(ast, "Keyword", "put_new") {
+		checkGetCall(call, false)
+	}
+
+	// Collect all clauses once via AllClauses + module/top-level lists (deduplicated).
+	type clauseKey struct {
+		startByte int
+		line      int
+		pattern   string
+	}
+	seenClause := make(map[clauseKey]bool)
+	var allClauses []elixirast.Clause
+	addClause := func(cl elixirast.Clause) {
+		k := clauseKey{startByte: cl.Span.StartByte, line: cl.Span.Line, pattern: cl.Pattern}
+		if seenClause[k] {
+			return
 		}
+		seenClause[k] = true
+		allClauses = append(allClauses, cl)
+	}
+	for _, cl := range elixirast.AllClauses(ast, "case") {
+		addClause(cl)
+	}
+	for _, cl := range ast.TopLevelClauses {
+		addClause(cl)
+	}
+	for _, mod := range elixirast.AllModules(ast) {
+		for _, cl := range mod.Clauses {
+			addClause(cl)
+		}
+	}
 
-		if elixirShiftZoneCallRe.MatchString(line) {
-			for j := i + 1; j < len(lines) && j <= i+6; j++ {
-				t := strings.TrimSpace(lines[j])
-				if t == "" || strings.HasPrefix(t, "#") {
-					continue
-				}
-				if elixirErrorFallbackVarRe.MatchString(t) {
-					matches = append(matches, llmcheat.Match{
-						PatternID: patternID,
-						Category:  patternCategory,
-						Path:      path,
-						Line:      uint(j + 1),
-						Message:   "DateTime.shift_zone error branch silently returns the unshifted DateTime instead of surfacing the error",
-						Severity:  llmcheat.SeverityHigh,
-					})
-					break
-				}
+	// 4. Silent verification skips (`{nil, _} -> :ok`) inside verify_*/validate_* functions.
+	for _, fn := range elixirast.AllFuncs(ast) {
+		if !elixirVerifyFuncNameRe.MatchString(fn.Name) {
+			continue
+		}
+		for _, cl := range allClauses {
+			if !elixirClauseInFunc(cl.Span, fn.Span) {
+				continue
+			}
+			if elixirVerifyNilPatternRe.MatchString(strings.TrimSpace(cl.Pattern)) && strings.TrimSpace(cl.BodyText) == ":ok" {
+				matches = append(matches, llmcheat.Match{
+					PatternID: patternID,
+					Category:  patternCategory,
+					Path:      path,
+					Line:      elixirSpanLine(cl.Span),
+					Message:   "verification function silently returns :ok when verification inputs are nil instead of failing closed",
+					Severity:  llmcheat.SeverityHigh,
+				})
 			}
 		}
 	}
 
+	// 5. DateTime.shift_zone error branch returning unshifted DateTime.
+	for _, call := range elixirast.FindCallsByName(ast, "DateTime", "shift_zone") {
+		callLine := int(elixirSpanLine(call.Span))
+		for _, cl := range allClauses {
+			clLine := int(elixirSpanLine(cl.Span))
+			if clLine < callLine || clLine > callLine+6 {
+				continue
+			}
+			if elixirErrorTuplePatternRe.MatchString(strings.TrimSpace(cl.Pattern)) &&
+				elixirBareVarBodyRe.MatchString(strings.TrimSpace(cl.BodyText)) {
+				matches = append(matches, llmcheat.Match{
+					PatternID: patternID,
+					Category:  patternCategory,
+					Path:      path,
+					Line:      uint(clLine),
+					Message:   "DateTime.shift_zone error branch silently returns the unshifted DateTime instead of surfacing the error",
+					Severity:  llmcheat.SeverityHigh,
+				})
+				break
+			}
+		}
+	}
+
+	sort.SliceStable(matches, func(i, j int) bool {
+		return matches[i].Line < matches[j].Line
+	})
 	return matches
 }
 
-func nextCodeLineIs(lines []string, idx int, want string) bool {
-	for j := idx + 1; j < len(lines) && j <= idx+3; j++ {
-		t := strings.TrimSpace(lines[j])
-		if t == "" || strings.HasPrefix(t, "#") {
-			continue
-		}
-		return t == want
+func elixirSpanLine(sp elixirast.Span) uint {
+	if sp.Line > 0 {
+		return uint(sp.Line)
+	}
+	return 1
+}
+
+func elixirClauseInFunc(cl, fn elixirast.Span) bool {
+	if fn.EndByte > fn.StartByte && cl.EndByte >= cl.StartByte && cl.StartByte > 0 {
+		return cl.StartByte >= fn.StartByte && cl.EndByte <= fn.EndByte
+	}
+	if fn.Line > 0 && cl.Line > 0 {
+		return cl.Line >= fn.Line
 	}
 	return false
 }
