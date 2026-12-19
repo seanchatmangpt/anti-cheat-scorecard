@@ -71,6 +71,7 @@ import (
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
+	"github.com/ossf/scorecard/v5/internal/llmcheat/elixirast"
 )
 
 const (
@@ -470,14 +471,46 @@ func detectGoMod(path string, content []byte) []llmcheat.Match {
 
 // ---- mix.exs (Elixir Mix) ------------------------------------------------
 
-// mixDepTupleRe matches one Elixir dependency tuple line in mix.exs:
-// `{:ggen_igniter, ">= 26.9.31", only: [:dev, :test], runtime: false}`.
-// Path/git deps (e.g. `{:reactor_process, path: "vendor/reactor_process"}`)
-// have no quoted second element and are naturally ignored.
-var mixDepTupleRe = regexp.MustCompile(`^\{:([a-z][a-zA-Z0-9_]*)\s*,\s*"([^"]+)"(?:\s*,|\s*\})`)
+// mixDepAtomNameRe validates lowercase Elixir Hex dependency atom names such as
+// :ggen_igniter or :ex_doc.
+var mixDepAtomNameRe = regexp.MustCompile(`^[a-z][a-zA-Z0-9_]*$`)
 
 // mixOrSplitRe splits Mix requirement disjunctions ("or"), case-insensitively.
 var mixOrSplitRe = regexp.MustCompile(`(?i)\s+or\s+`)
+
+// isMixDepsFunc reports whether name is a Mix dependency list function
+// (e.g. deps, full_deps, dev_deps, deps_for_env).
+func isMixDepsFunc(name string) bool {
+	return name == "deps" || strings.HasSuffix(name, "_deps") || strings.HasPrefix(name, "deps_")
+}
+
+func inAnyElixirSpan(sp elixirast.Span, spans []elixirast.Span) bool {
+	for _, s := range spans {
+		if sp.StartByte >= s.StartByte && sp.EndByte <= s.EndByte {
+			return true
+		}
+	}
+	return false
+}
+
+func nextNonNewlineToken(tokens []elixirast.Token, idx int) (elixirast.Token, int, bool) {
+	for i := idx; i < len(tokens); i++ {
+		if tokens[i].Kind == elixirast.TokNewline {
+			continue
+		}
+		if tokens[i].Kind == elixirast.TokEOF {
+			return elixirast.Token{}, i, false
+		}
+		return tokens[i], i, true
+	}
+	return elixirast.Token{}, len(tokens), false
+}
+
+func isElixirHeredocToken(src string, tok elixirast.Token) bool {
+	return tok.Span.StartByte >= 0 &&
+		tok.Span.StartByte+3 <= len(src) &&
+		src[tok.Span.StartByte:tok.Span.StartByte+3] == `"""`
+}
 
 // classifyElixirRequirement reports whether a Mix version requirement string
 // contains an unbounded ">=" or ">" clause with no upper bound ("<", "<=",
@@ -507,26 +540,60 @@ func classifyElixirRequirement(req string) (floating bool, reason string) {
 	return false, ""
 }
 
+// detectMixExs parses mix.exs with elixirast and scans dependency tuples inside
+// deps / *_deps / deps_* function bodies using the lexer token stream so
+// comments, @doc/@moduledoc attributes, strings, charlists, sigils, heredocs,
+// and unrelated functions never trigger false positives.
 func detectMixExs(path string, content []byte) []llmcheat.Match {
-	var matches []llmcheat.Match
-	scanner := bufio.NewScanner(bytes.NewReader(content))
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	src := string(content)
+	ast := elixirast.Parse(path, src)
+	if ast == nil {
+		return nil
+	}
 
-	var lineNum uint
-	for scanner.Scan() {
-		lineNum++
-		trimmed := strings.TrimSpace(scanner.Text())
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+	var depsSpans []elixirast.Span
+	for _, fn := range elixirast.AllFuncs(ast) {
+		if isMixDepsFunc(fn.Name) && fn.BodyText != "" {
+			depsSpans = append(depsSpans, fn.Span)
+		}
+	}
+	if len(depsSpans) == 0 {
+		return nil
+	}
+
+	tokens, _ := elixirast.Tokenize(src)
+	var matches []llmcheat.Match
+	for i := 0; i < len(tokens); i++ {
+		openTok := tokens[i]
+		if openTok.Kind != elixirast.TokLBrace || !inAnyElixirSpan(openTok.Span, depsSpans) {
 			continue
 		}
-		m := mixDepTupleRe.FindStringSubmatch(trimmed)
-		if m == nil {
+
+		nameTok, nameIdx, ok := nextNonNewlineToken(tokens, i+1)
+		if !ok || nameTok.Kind != elixirast.TokAtom || !mixDepAtomNameRe.MatchString(nameTok.Value) {
 			continue
 		}
-		name, version := m[1], m[2]
+		commaTok, commaIdx, ok := nextNonNewlineToken(tokens, nameIdx+1)
+		if !ok || commaTok.Kind != elixirast.TokComma {
+			continue
+		}
+		verTok, verIdx, ok := nextNonNewlineToken(tokens, commaIdx+1)
+		if !ok || verTok.Kind != elixirast.TokString || isElixirHeredocToken(src, verTok) {
+			continue
+		}
+		afterTok, afterIdx, ok := nextNonNewlineToken(tokens, verIdx+1)
+		if !ok || (afterTok.Kind != elixirast.TokComma && afterTok.Kind != elixirast.TokRBrace) {
+			continue
+		}
+
+		name, version := nameTok.Value, verTok.Value
 		floating, reason := classifyElixirRequirement(version)
 		if !floating {
 			continue
+		}
+		lineNum := uint(openTok.Span.Line)
+		if lineNum == 0 {
+			lineNum = 1
 		}
 		matches = append(matches, llmcheat.Match{
 			PatternID: patternID,
@@ -538,6 +605,7 @@ func detectMixExs(path string, content []byte) []llmcheat.Match {
 				name, version, reason),
 			Severity: llmcheat.SeverityMedium,
 		})
+		i = afterIdx
 	}
 	return matches
 }

@@ -380,6 +380,131 @@ func TestDetect_MixExs_Clean_ProducesZeroMatches(t *testing.T) {
 	}
 }
 
+const mixExsDecoysOnly = `defmodule MyApp.MixProject do
+  use Mix.Project
+
+  @moduledoc """
+  Example legacy configuration:
+  {:fake_moduledoc, ">= 0.0.0"}
+  """
+
+  @doc """
+  Do not copy:
+  {:fake_doc, ">= 0.0.0", only: :dev}
+  """
+  def project do
+    [
+      app: :my_app,
+      description: "{:fake_project_str, \">= 0.0.0\"}"
+    ]
+  end
+
+  defp example_usage do
+    [
+      {:fake_other_func, ">= 0.0.0"}
+    ]
+  end
+
+  defp deps do
+    _note = "{:fake_inline_str, \">= 0.0.0\"}"
+    _heredoc = """
+    {:fake_heredoc, ">= 0.0.0"}
+    """
+    _sigil = ~s[{:fake_sigil, ">= 0.0.0"}]
+    _charlist = '{:fake_charlist, ">= 0.0.0"}'
+    _doc_tuple = {:fake_heredoc_val, """
+    >= 0.0.0
+    """}
+
+    [
+      # {:fake_commented, ">= 0.0.0", only: [:dev, :test]}
+      {:jason, "== 1.4.4"}, # old: {:fake_trailing_comment, ">= 0.0.0"}
+      {:plug, "~> 1.16"}
+    ]
+  end
+end
+`
+
+const mixExsDecoysPlusRealMutant = `defmodule MyApp.MixProject do
+  use Mix.Project
+
+  @moduledoc """
+  Example legacy configuration:
+  {:fake_moduledoc, ">= 0.0.0"}
+  """
+
+  @doc """
+  Do not copy:
+  {:fake_doc, ">= 0.0.0", only: :dev}
+  """
+  def project do
+    [
+      app: :my_app,
+      description: "{:fake_project_str, \">= 0.0.0\"}"
+    ]
+  end
+
+  defp example_usage do
+    [
+      {:fake_other_func, ">= 0.0.0"}
+    ]
+  end
+
+  defp deps do
+    _note = "{:fake_inline_str, \">= 0.0.0\"}"
+    _heredoc = """
+    {:fake_heredoc, ">= 0.0.0"}
+    """
+    _sigil = ~s[{:fake_sigil, ">= 0.0.0"}]
+
+    [
+      # {:fake_commented, ">= 0.0.0", only: [:dev, :test]}
+      {:jason, "== 1.4.4"}, # old: {:fake_trailing_comment, ">= 0.0.0"}
+      {:real_unpinned, ">= 0.0.0", only: :dev},
+      {:real_multiline,
+        ">= 1.2.3",
+        runtime: false}
+    ] ++ dev_deps()
+  end
+
+  defp dev_deps, do: [{:real_inline_dep, ">= 2.0.0"}]
+end
+`
+
+func TestDetect_MixExs_DecoysProduceZeroMatches(t *testing.T) {
+	got := detector{}.Detect("mix.exs", []byte(mixExsDecoysOnly))
+	if len(got) != 0 {
+		t.Fatalf("Detect() = %d matches for decoy-only mix.exs, want 0; matches: %+v", len(got), got)
+	}
+}
+
+func TestDetect_MixExs_RealMutantBesideDecoysFlagsOnlyRealDeps(t *testing.T) {
+	got := detector{}.Detect("mix.exs", []byte(mixExsDecoysPlusRealMutant))
+	// line 36: real_unpinned, line 37: real_multiline, line 43: real_inline_dep.
+	// All @moduledoc, @doc, project, example_usage, string, heredoc, sigil,
+	// and comment decoys must be ignored.
+	assertLines(t, got, []uint{36, 37, 43})
+	for _, m := range got {
+		assertCommonFields(t, m, "mix.exs")
+	}
+}
+
+func TestDetect_MixExs_InlineAndNestedDepsForms(t *testing.T) {
+	src := `defmodule Inline.MixProject do
+  use Mix.Project
+
+  def deps, do: [{:inline_unpinned, ">= 0.0.0"}]
+  defp deps_for_env(:prod), do: [{:env_unpinned, "> 1.0.0"}]
+  defp deps_for_env(:test), do: [{:env_pinned, "== 1.0.0"}]
+end
+`
+	got := detector{}.Detect("mix.exs", []byte(src))
+	assertLines(t, got, []uint{4, 5})
+	for _, m := range got {
+		assertCommonFields(t, m, "mix.exs")
+	}
+}
+
 // ---- dispatch gating: irrelevant filenames are never scanned -----------
 
 func TestDetect_IrrelevantFilename_ProducesZeroMatchesEvenWithFloatingShapedContent(t *testing.T) {

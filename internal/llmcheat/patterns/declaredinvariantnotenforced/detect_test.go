@@ -206,6 +206,173 @@ end
 			src:  `let body_raw = kv.get("projection_seal.manifest_body_sha512").ok_or(RefusalCode::E811)?;`,
 			want: 0,
 		},
+		// Paired Elixir AST decoy vs real-mutant tests.
+		{
+			name: "decoy: @moduledoc and @doc prose mimicking verifier bugs",
+			path: "lib/ash_pplan/docs_only.ex",
+			src: `defmodule AshPPlan.DocsOnly do
+  @moduledoc """
+  Example legacy code (not executed):
+  def verify_roundtrip!(a, b) do
+    a.states == b.states and a.goals == b.goals
+  end
+  def collect_powl_events(events, a, b) do
+    if a.operator == :activity and b.operator == :activity do
+      Enum.reduce(events, %{}, fn {ev, i}, acc -> Map.put_new(acc, ev, i) end)
+    end
+  end
+  """
+
+  @doc """
+  Avoid:
+  def validate_opts(opts) do
+    case Keyword.get(opts, :mode) do
+      nil -> :ok
+      {nil, _} -> :ok
+      _ -> :error
+    end
+  end
+  """
+  def helper(x), do: x
+end
+`,
+			want: 0,
+		},
+		{
+			name: "decoy: comments, strings, and sigils inside real verifier functions",
+			path: "lib/ash_pplan/decoy_verifiers.ex",
+			src: `defmodule AshPPlan.DecoyVerifiers do
+  def verify_roundtrip!(a, b) do
+    # domain.states == reconstructed.states and domain.goals == reconstructed.goals
+    _note = "a.states == b.states and a.goals == b.goals"
+    _sigil = ~s(a.states and b.goals)
+    a.transitions == b.transitions
+  end
+
+  def collect_powl_nodes(events, a, b) do
+    # Map.put_new(acc, a, b)
+    # a.operator == :activity and b.operator == :activity
+    _s = "Map.put_new(acc, :k, 1) and a.operator == :activity and b.operator == :activity"
+    _r = ~r/\.operator == :activity and .*\.operator == :activity/
+    _w = ~w(Map.put_new Keyword.get)
+    Enum.group_by(events, &elem(&1, 0), &elem(&1, 1))
+  end
+
+  def validate_header(val, _opts) do
+    # Keyword.get(opts, :instrument)
+    # {nil, _} -> :ok
+    _doc = "Keyword.get(opts, :instrument) {nil, _} -> :ok nil -> :ok"
+    _sig = ~S(case Keyword.get(opts, :k) do nil -> :ok end)
+    case val do
+      nil -> :ok
+      {nil, _} -> ":ok"
+      _ -> {:error, :invalid}
+    end
+  end
+end
+`,
+			want: 0,
+		},
+		{
+			name: "mutant: verify_roundtrip! with transitions only in comment and error string",
+			path: "lib/ash_pplan/real_roundtrip.exs",
+			src: `defmodule AshPPlan.RealRoundtrip do
+  def verify_roundtrip!(domain, reconstructed) do
+    # TODO: compare domain.transitions too
+    if MapSet.equal?(domain.states, reconstructed.states) and
+         MapSet.equal?(domain.goals, reconstructed.goals) do
+      :ok
+    else
+      raise "roundtrip failed: check transitions"
+    end
+  end
+end
+`,
+			want:     1,
+			wantLine: 2,
+			wantSev:  llmcheat.SeverityHigh,
+		},
+		{
+			name: "mutant: collect_powl_* with Map.put_new and multiline activity-only check",
+			path: "lib/ash_pplan/real_powl.ex",
+			src: `defmodule AshPPlan.RealPowl do
+  def collect_powl_edges(events, a, b) do
+    if a.operator == :activity and
+         b.operator == :activity do
+      Enum.reduce(events, %{}, fn {ev, idx}, acc -> Map.put_new(acc, ev.id, idx) end)
+    end
+  end
+end
+`,
+			want:    2,
+			wantSev: llmcheat.SeverityHigh,
+		},
+		{
+			name: "mutant: inline do: verify_powl_* calling Map.put_new",
+			path: "lib/ash_pplan/inline_powl.ex",
+			src: `defmodule AshPPlan.InlinePowl do
+  def verify_powl_inline(acc, k, v), do: Map.put_new(acc, k, v)
+end
+`,
+			want:     1,
+			wantLine: 2,
+			wantSev:  llmcheat.SeverityHigh,
+		},
+		{
+			name: "mutant: validate_* with real Keyword.get(opts, ...) and {_, nil} / bare nil -> :ok",
+			path: "lib/ash_pplan/real_validate.ex",
+			src: `defmodule AshPPlan.RealValidate do
+  def validate_receipt(opts) do
+    case {Keyword.get(opts, :a), Keyword.get(opts, :b)} do
+      {_, nil} -> :ok
+      {a, b} -> verify(a, b)
+    end
+  end
+  def verify_flag(opts) do
+    case Keyword.get(opts, :flag) do
+      nil -> :ok # silently bypassed
+      flag -> check(flag)
+    end
+  end
+end
+`,
+			want:    2,
+			wantSev: llmcheat.SeverityHigh,
+		},
+		{
+			name: "decoy: validate_* with non-opts Keyword.get and bare nil -> :ok",
+			path: "lib/ash_pplan/non_opts_validate.ex",
+			src: `defmodule AshPPlan.NonOptsValidate do
+  def validate_other(config, _opts) do
+    case Keyword.get(config, :flag) do
+      nil -> :ok
+      flag -> check(flag)
+    end
+  end
+end
+`,
+			want: 0,
+		},
+		{
+			name: "mutant: verify_ocel_* with {nil, nil} -> :ok in nested module",
+			path: "lib/ash_pplan/nested.exs",
+			src: `defmodule AshPPlan.Outer do
+  defmodule Inner do
+    def verify_ocel_chain(pair) do
+      case pair do
+        {nil, nil} ->
+          :ok
+        {a, b} ->
+          check(a, b)
+      end
+    end
+  end
+end
+`,
+			want:     1,
+			wantLine: 5,
+			wantSev:  llmcheat.SeverityHigh,
+		},
 	}
 
 	for _, tc := range tests {

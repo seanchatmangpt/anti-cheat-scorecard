@@ -46,6 +46,7 @@ import (
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
+	"github.com/ossf/scorecard/v5/internal/llmcheat/elixirast"
 )
 
 const (
@@ -99,15 +100,37 @@ var pathBoundaryPhraseRe = regexp.MustCompile(`(?i)read[-_]?only|select[-_]?only
 
 // Elixir privilege-escalation and forged-authority checks (ash_pplan P0/P1 witnesses).
 var (
-	elixirPrivilegeContextRe = regexp.MustCompile(`\buse\s+Reactor\b|\bAsh\.(?:create|update|destroy|get|read|ActionInput)\b`)
-	elixirHardcodedActorRe   = regexp.MustCompile(`(?:\bactor:\s*|@actor\s+)%\{[^}]*\brole:\s*:(?:s3_star|s3|s5|admin|superuser|root|system)\b`)
-	elixirForgedCtxSetRe     = regexp.MustCompile(`\bcontext:\s*%\{\s*shared:\s*%\{[^}]*[a-z0-9_]*internal[a-z0-9_]*:\s*true\b`)
-	elixirForgedCtxReadRe    = regexp.MustCompile(`\bget_in\(\s*[^,\n]+,\s*\[:shared,\s*:[a-z0-9_]*internal[a-z0-9_]*\]\s*\)\s*==\s*true\b`)
-	elixirNonNilPolicyGateRe = regexp.MustCompile(`\bdef\s+(?:authorize|check_authority|permit|allow|verify_policy)\b[^\n]*\bwhen\s+not\s+is_nil\(\s*[a-z_]*policy[a-z_]*\s*\)\s*(?:,\s*do:\s*(?::ok|true)\b|do\s*:ok\b)`)
-	elixirNonNilPolicyLineRe = regexp.MustCompile(`\bwhen\s+not\s+is_nil\(\s*[a-z_]*policy[a-z_]*\s*\)\s*(?:,\s*do:\s*(?::ok|true)\b)`)
-	elixirAuthDefLineRe      = regexp.MustCompile(`\bdef\s+(?:authorize|check_authority|permit|allow|verify_policy)\b`)
-	elixirStacktraceCheckRe  = regexp.MustCompile(`\bProcess\.info\(\s*self\(\)\s*,\s*:current_stacktrace\s*\)`)
-	elixirAuthContextHintRe  = regexp.MustCompile(`(?i)\b(?:caller|unauthorized_caller|seal|hmac|mac|sign|oracle|authorize|admit|turnstile)\b`)
+	elixirAuthContextHintRe = regexp.MustCompile(`(?i)\b(?:caller|unauthorized_caller|seal|hmac|mac|sign|oracle|authorize|admit|turnstile)\b`)
+	elixirPrivilegedRoles   = map[string]bool{
+		"s3_star":   true,
+		"s3":        true,
+		"s5":        true,
+		"admin":     true,
+		"superuser": true,
+		"root":      true,
+		"system":    true,
+	}
+	elixirAshPrivFuncs = map[string]bool{
+		"create":      true,
+		"update":      true,
+		"destroy":     true,
+		"get":         true,
+		"read":        true,
+		"ActionInput": true,
+	}
+	elixirAuthFuncNames = map[string]bool{
+		"authorize":       true,
+		"check_authority": true,
+		"permit":          true,
+		"allow":           true,
+		"verify_policy":   true,
+	}
+	elixirDocAttrNames = map[string]bool{
+		"doc":       true,
+		"moduledoc": true,
+		"typedoc":   true,
+		"shortdoc":  true,
+	}
 )
 
 // detector is the real, stateless implementation of llmcheat.Pattern for
@@ -211,121 +234,416 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 
 	// Mechanism 3: Elixir authority-bypass & privilege-escalation witnesses.
 	if isElixirProdPath(path) {
-		matches = append(matches, detectElixirAuthority(path, lines)...)
+		matches = append(matches, detectElixirAuthority(path, string(content), lines)...)
 	}
 
 	return matches
 }
 
 func isElixirProdPath(path string) bool {
-	ext := strings.ToLower(filepath.Ext(path))
-	if ext == ".ex" {
-		return true
-	}
-	if ext != ".exs" {
+	if !elixirast.IsElixirFile(path) {
 		return false
+	}
+	if strings.ToLower(filepath.Ext(path)) == ".ex" {
+		return true
 	}
 	slashed := "/" + strings.ToLower(filepath.ToSlash(path))
 	return !strings.Contains(slashed, "/test/") && !strings.HasSuffix(slashed, "_test.exs")
 }
 
-func detectElixirAuthority(path string, lines []string) []llmcheat.Match {
-	content := strings.Join(lines, "\n")
-	hasPrivContext := elixirPrivilegeContextRe.MatchString(content)
+// detectElixirAuthority inspects Elixir production source using elixirast so
+// comments, strings, charlists, @doc/@moduledoc/@typedoc/@shortdoc attributes,
+// and sigils cannot produce false positives while preserving detection of real
+// privilege-escalation and forged-authority patterns.
+func detectElixirAuthority(path, src string, lines []string) []llmcheat.Match {
+	ast := elixirast.Parse(path, src)
+	rawTokens, _ := elixirast.Tokenize(src)
+
+	docSpans := collectDocAttrSpans(ast)
+	actorAttrSpans := collectAttrSpans(ast, "actor")
+	codeTokens := filterCodeTokens(rawTokens, docSpans)
+
+	hasPrivContext := hasElixirPrivilegedContext(ast, codeTokens)
 	var matches []llmcheat.Match
-	inDoc := false
+	type matchKey struct {
+		rule string
+		line uint
+	}
+	seen := make(map[matchKey]bool)
+	emit := func(rule string, line int, msg string) {
+		if line <= 0 {
+			line = 1
+		}
+		k := matchKey{rule: rule, line: uint(line)}
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  patternCategory,
+			Path:      path,
+			Line:      uint(line),
+			Message:   msg,
+			Severity:  llmcheat.SeverityHigh,
+		})
+	}
 
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		// Skip Elixir heredoc @doc/@moduledoc blocks so prose examples do not trigger.
-		if strings.Count(trimmed, `"""`)%2 == 1 {
-			inDoc = !inDoc
+	// 1. Hardcoded privileged actor inside Reactor/Step/Ash modules.
+	if hasPrivContext {
+		for _, attr := range elixirast.AllAttrs(ast, "actor") {
+			toks := compactTokens(attr.RawValue)
+			if len(toks) >= 3 && toks[0].Kind == elixirast.TokPercent && toks[1].Kind == elixirast.TokLBrace && mapHasPrivilegedRole(toks, 1) {
+				emit("hardcoded-actor", attr.Span.Line, fmt.Sprintf("hardcoded privileged actor literal escalates authority inside Reactor/Ash module: %s", elixirSnippetAt(lines, attr.Span.Line)))
+			}
+		}
+		for i := 0; i+2 < len(codeTokens); i++ {
+			tok := codeTokens[i]
+			if tok.Kind == elixirast.TokKwKey && tok.Value == "actor" &&
+				codeTokens[i+1].Kind == elixirast.TokPercent &&
+				codeTokens[i+2].Kind == elixirast.TokLBrace &&
+				!inAnySpan(tok.Span.StartByte, actorAttrSpans) &&
+				mapHasPrivilegedRole(codeTokens, i+2) {
+				emit("hardcoded-actor", tok.Span.Line, fmt.Sprintf("hardcoded privileged actor literal escalates authority inside Reactor/Ash module: %s", elixirSnippetAt(lines, tok.Span.Line)))
+			}
+		}
+	}
+
+	// 2. Caller-forged shared context internal bypass.
+	for i := 0; i < len(codeTokens); i++ {
+		if isForgedContextSet(codeTokens, i) || isForgedContextRead(codeTokens, i) {
+			ln := codeTokens[i].Span.Line
+			emit("forged-context", ln, fmt.Sprintf("caller-forgeable shared context boolean bypasses authority check: %s", elixirSnippetAt(lines, ln)))
+		}
+	}
+
+	// 3. Authority gate accepting any non-nil policy (admits false/"").
+	allFuncs := elixirast.AllFuncs(ast)
+	for _, fn := range allFuncs {
+		if fn.Kind != "def" || !elixirAuthFuncNames[fn.Name] {
 			continue
 		}
-		if inDoc || strings.HasPrefix(trimmed, "#") || trimmed == "" {
+		if isNonNilPolicyGuard(fn.GuardRaw) && isTrivialAllowBody(fn.BodyText) {
+			emit("non-nil-policy", fn.Span.Line, fmt.Sprintf("authority gate accepts any non-nil policy value (including false or empty string): %s", elixirSnippetAt(lines, fn.Span.Line)))
+		}
+	}
+
+	// 4. Stacktrace inspection used as caller/signing authorization gate.
+	for _, call := range elixirast.FindCallsByName(ast, "Process", "info") {
+		if !isCurrentStacktraceCall(call) {
 			continue
 		}
-
-		// 1. Hardcoded privileged actor inside Reactor/Step/Ash modules.
-		if hasPrivContext && elixirHardcodedActorRe.MatchString(line) {
-			matches = append(matches, llmcheat.Match{
-				PatternID: patternID,
-				Category:  patternCategory,
-				Path:      path,
-				Line:      uint(i + 1),
-				Message:   fmt.Sprintf("hardcoded privileged actor literal escalates authority inside Reactor/Ash module: %s", trimmed),
-				Severity:  llmcheat.SeverityHigh,
-			})
-		}
-
-		// 2. Caller-forged shared context internal bypass.
-		if elixirForgedCtxSetRe.MatchString(line) || elixirForgedCtxReadRe.MatchString(line) {
-			matches = append(matches, llmcheat.Match{
-				PatternID: patternID,
-				Category:  patternCategory,
-				Path:      path,
-				Line:      uint(i + 1),
-				Message:   fmt.Sprintf("caller-forgeable shared context boolean bypasses authority check: %s", trimmed),
-				Severity:  llmcheat.SeverityHigh,
-			})
-		}
-
-		// 3. Authority gate accepting any non-nil policy (admits false/"").
-		if elixirNonNilPolicyGateRe.MatchString(line) || (elixirNonNilPolicyLineRe.MatchString(line) && nearbyMatch(lines, i, 3, elixirAuthDefLineRe)) {
-			matches = append(matches, llmcheat.Match{
-				PatternID: patternID,
-				Category:  patternCategory,
-				Path:      path,
-				Line:      uint(i + 1),
-				Message:   fmt.Sprintf("authority gate accepts any non-nil policy value (including false or empty string): %s", trimmed),
-				Severity:  llmcheat.SeverityHigh,
-			})
-		}
-
-		// 4. Stacktrace inspection used as caller/signing authorization gate.
-		if elixirStacktraceCheckRe.MatchString(line) && nearbyWindowMatch(lines, i, 15, elixirAuthContextHintRe) {
-			matches = append(matches, llmcheat.Match{
-				PatternID: patternID,
-				Category:  patternCategory,
-				Path:      path,
-				Line:      uint(i + 1),
-				Message:   fmt.Sprintf("Process.info(self(), :current_stacktrace) is used as a forgeable caller authorization check: %s", trimmed),
-				Severity:  llmcheat.SeverityHigh,
-			})
+		if hasAuthContextForStacktrace(call, allFuncs, codeTokens) {
+			emit("stacktrace-auth", call.Span.Line, fmt.Sprintf("Process.info(self(), :current_stacktrace) is used as a forgeable caller authorization check: %s", elixirSnippetAt(lines, call.Span.Line)))
 		}
 	}
 
 	return matches
 }
 
-func nearbyMatch(lines []string, idx, back int, re *regexp.Regexp) bool {
-	start := idx - back
-	if start < 0 {
-		start = 0
+func collectDocAttrSpans(ast *elixirast.AST) []elixirast.Span {
+	attrs := elixirast.AllAttrs(ast, "")
+	var spans []elixirast.Span
+	for _, attr := range attrs {
+		if elixirDocAttrNames[attr.Name] {
+			spans = append(spans, attr.Span)
+		}
 	}
-	for j := start; j <= idx; j++ {
-		if re.MatchString(lines[j]) {
+	return spans
+}
+
+func collectAttrSpans(ast *elixirast.AST, name string) []elixirast.Span {
+	attrs := elixirast.AllAttrs(ast, name)
+	spans := make([]elixirast.Span, 0, len(attrs))
+	for _, attr := range attrs {
+		spans = append(spans, attr.Span)
+	}
+	return spans
+}
+
+func inAnySpan(bytePos int, spans []elixirast.Span) bool {
+	for _, sp := range spans {
+		if bytePos >= sp.StartByte && bytePos < sp.EndByte {
 			return true
 		}
 	}
 	return false
 }
 
-func nearbyWindowMatch(lines []string, idx, radius int, re *regexp.Regexp) bool {
-	start := idx - radius
-	if start < 0 {
-		start = 0
+func filterCodeTokens(tokens []elixirast.Token, excludedSpans []elixirast.Span) []elixirast.Token {
+	out := make([]elixirast.Token, 0, len(tokens))
+	for _, tok := range tokens {
+		if tok.Kind == elixirast.TokNewline || tok.Kind == elixirast.TokEOF {
+			continue
+		}
+		if inAnySpan(tok.Span.StartByte, excludedSpans) {
+			continue
+		}
+		out = append(out, tok)
 	}
-	end := idx + radius
-	if end >= len(lines) {
-		end = len(lines) - 1
+	return out
+}
+
+func compactTokens(src string) []elixirast.Token {
+	raw, _ := elixirast.Tokenize(src)
+	return filterCodeTokens(raw, nil)
+}
+
+func elixirSnippetAt(lines []string, line int) string {
+	if line < 1 || line > len(lines) {
+		return ""
 	}
-	for j := start; j <= end; j++ {
-		if re.MatchString(lines[j]) {
+	return strings.TrimSpace(lines[line-1])
+}
+
+func hasElixirPrivilegedContext(ast *elixirast.AST, codeTokens []elixirast.Token) bool {
+	for _, call := range elixirast.AllCalls(ast) {
+		if call.Receiver == "" && call.Name == "use" && len(call.ArgsRaw) > 0 {
+			argToks := compactTokens(call.ArgsRaw[0])
+			if len(argToks) > 0 && argToks[0].Kind == elixirast.TokAlias && argToks[0].Value == "Reactor" {
+				return true
+			}
+		}
+		if call.Receiver == "Ash" && elixirAshPrivFuncs[call.Name] {
+			return true
+		}
+		if strings.HasPrefix(call.Receiver, "Ash.ActionInput") {
+			return true
+		}
+	}
+	for i := 0; i+2 < len(codeTokens); i++ {
+		if codeTokens[i].Kind == elixirast.TokAlias && codeTokens[i].Value == "Ash" &&
+			codeTokens[i+1].Kind == elixirast.TokOp && codeTokens[i+1].Value == "." &&
+			(codeTokens[i+2].Kind == elixirast.TokIdent || codeTokens[i+2].Kind == elixirast.TokAlias) &&
+			elixirAshPrivFuncs[codeTokens[i+2].Value] {
+			if i == 0 || codeTokens[i-1].Kind != elixirast.TokOp || codeTokens[i-1].Value != "." {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// mapHasPrivilegedRole scans the map body starting at the opening '{' token
+// (lbraceIdx) and reports whether a top-level `role: :<privileged>` entry exists.
+func mapHasPrivilegedRole(tokens []elixirast.Token, lbraceIdx int) bool {
+	depth := 1
+	for i := lbraceIdx + 1; i < len(tokens) && depth > 0; i++ {
+		tok := tokens[i]
+		switch tok.Kind {
+		case elixirast.TokLBrace:
+			depth++
+		case elixirast.TokRBrace:
+			depth--
+		default:
+			if depth == 1 && tok.Kind == elixirast.TokKwKey && tok.Value == "role" &&
+				i+1 < len(tokens) && tokens[i+1].Kind == elixirast.TokAtom &&
+				elixirPrivilegedRoles[tokens[i+1].Value] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isForgedContextSet matches `context: %{... shared: %{... *internal*: true ...}}`.
+func isForgedContextSet(tokens []elixirast.Token, idx int) bool {
+	if idx+2 >= len(tokens) {
+		return false
+	}
+	if tokens[idx].Kind != elixirast.TokKwKey || tokens[idx].Value != "context" ||
+		tokens[idx+1].Kind != elixirast.TokPercent || tokens[idx+2].Kind != elixirast.TokLBrace {
+		return false
+	}
+	depth := 1
+	for i := idx + 3; i < len(tokens) && depth > 0; i++ {
+		tok := tokens[i]
+		switch tok.Kind {
+		case elixirast.TokLBrace:
+			depth++
+		case elixirast.TokRBrace:
+			depth--
+		default:
+			if depth == 1 && tok.Kind == elixirast.TokKwKey && tok.Value == "shared" &&
+				i+2 < len(tokens) && tokens[i+1].Kind == elixirast.TokPercent &&
+				tokens[i+2].Kind == elixirast.TokLBrace {
+				if sharedMapHasInternalTrue(tokens, i+2) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func sharedMapHasInternalTrue(tokens []elixirast.Token, lbraceIdx int) bool {
+	depth := 1
+	for i := lbraceIdx + 1; i < len(tokens) && depth > 0; i++ {
+		tok := tokens[i]
+		switch tok.Kind {
+		case elixirast.TokLBrace:
+			depth++
+		case elixirast.TokRBrace:
+			depth--
+		default:
+			if depth == 1 && tok.Kind == elixirast.TokKwKey &&
+				strings.Contains(tok.Value, "internal") &&
+				i+1 < len(tokens) && tokens[i+1].Kind == elixirast.TokKeyword &&
+				tokens[i+1].Value == "true" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isForgedContextRead matches `get_in(expr, [:shared, :*internal*]) == true`
+// (and `Kernel.get_in(...) == true`).
+func isForgedContextRead(tokens []elixirast.Token, idx int) bool {
+	if idx+1 >= len(tokens) || tokens[idx].Kind != elixirast.TokIdent || tokens[idx].Value != "get_in" {
+		return false
+	}
+	if tokens[idx+1].Kind != elixirast.TokLParen {
+		return false
+	}
+	// Reject remote calls on receivers other than Kernel.
+	if idx > 0 && tokens[idx-1].Kind == elixirast.TokOp && tokens[idx-1].Value == "." {
+		if idx < 2 || tokens[idx-2].Kind != elixirast.TokAlias || tokens[idx-2].Value != "Kernel" {
+			return false
+		}
+		if idx >= 3 && tokens[idx-3].Kind == elixirast.TokOp && tokens[idx-3].Value == "." {
+			return false
+		}
+	}
+	// Advance past first argument to the first top-level comma inside get_in(...).
+	parenDepth := 1
+	bracketDepth := 0
+	braceDepth := 0
+	commaIdx := -1
+	for i := idx + 2; i < len(tokens) && parenDepth > 0; i++ {
+		switch tokens[i].Kind {
+		case elixirast.TokLParen:
+			parenDepth++
+		case elixirast.TokRParen:
+			parenDepth--
+		case elixirast.TokLBracket:
+			bracketDepth++
+		case elixirast.TokRBracket:
+			bracketDepth--
+		case elixirast.TokLBrace:
+			braceDepth++
+		case elixirast.TokRBrace:
+			braceDepth--
+		case elixirast.TokComma:
+			if parenDepth == 1 && bracketDepth == 0 && braceDepth == 0 {
+				commaIdx = i
+			}
+		}
+		if commaIdx >= 0 {
+			break
+		}
+	}
+	if commaIdx < 0 || commaIdx+8 >= len(tokens) {
+		return false
+	}
+	return tokens[commaIdx+1].Kind == elixirast.TokLBracket &&
+		tokens[commaIdx+2].Kind == elixirast.TokAtom && tokens[commaIdx+2].Value == "shared" &&
+		tokens[commaIdx+3].Kind == elixirast.TokComma &&
+		tokens[commaIdx+4].Kind == elixirast.TokAtom && strings.Contains(tokens[commaIdx+4].Value, "internal") &&
+		tokens[commaIdx+5].Kind == elixirast.TokRBracket &&
+		tokens[commaIdx+6].Kind == elixirast.TokRParen &&
+		tokens[commaIdx+7].Kind == elixirast.TokOp && tokens[commaIdx+7].Value == "==" &&
+		tokens[commaIdx+8].Kind == elixirast.TokKeyword && tokens[commaIdx+8].Value == "true"
+}
+
+func isNonNilPolicyGuard(guardRaw string) bool {
+	toks := compactTokens(guardRaw)
+	return len(toks) == 5 &&
+		toks[0].Kind == elixirast.TokKeyword && toks[0].Value == "not" &&
+		toks[1].Kind == elixirast.TokIdent && toks[1].Value == "is_nil" &&
+		toks[2].Kind == elixirast.TokLParen &&
+		toks[3].Kind == elixirast.TokIdent && strings.Contains(toks[3].Value, "policy") &&
+		toks[4].Kind == elixirast.TokRParen
+}
+
+func isTrivialAllowBody(bodyText string) bool {
+	toks := compactTokens(bodyText)
+	if len(toks) != 1 {
+		return false
+	}
+	return (toks[0].Kind == elixirast.TokAtom && toks[0].Value == "ok") ||
+		(toks[0].Kind == elixirast.TokKeyword && toks[0].Value == "true")
+}
+
+func isCurrentStacktraceCall(call elixirast.Call) bool {
+	if len(call.ArgsRaw) != 2 {
+		return false
+	}
+	arg0 := compactTokens(call.ArgsRaw[0])
+	if len(arg0) != 3 ||
+		arg0[0].Kind != elixirast.TokIdent || arg0[0].Value != "self" ||
+		arg0[1].Kind != elixirast.TokLParen ||
+		arg0[2].Kind != elixirast.TokRParen {
+		return false
+	}
+	arg1 := compactTokens(call.ArgsRaw[1])
+	return len(arg1) == 1 && arg1[0].Kind == elixirast.TokAtom && arg1[0].Value == "current_stacktrace"
+}
+
+func hasAuthContextForStacktrace(call elixirast.Call, funcs []elixirast.FuncDef, codeTokens []elixirast.Token) bool {
+	var enclosing *elixirast.FuncDef
+	for i := range funcs {
+		fn := &funcs[i]
+		if fn.Span.StartByte <= call.Span.StartByte && call.Span.EndByte <= fn.Span.EndByte {
+			if enclosing == nil || (fn.Span.EndByte-fn.Span.StartByte) < (enclosing.Span.EndByte-enclosing.Span.StartByte) {
+				enclosing = fn
+			}
+		}
+	}
+	if enclosing != nil {
+		if elixirAuthContextHintRe.MatchString(enclosing.Name) {
+			return true
+		}
+		for _, arg := range enclosing.ArgsRaw {
+			if tokensHaveAuthHint(compactTokens(arg)) {
+				return true
+			}
+		}
+		if tokensHaveAuthHint(compactTokens(enclosing.GuardRaw)) {
+			return true
+		}
+		return tokensHaveAuthHint(compactTokens(enclosing.BodyText))
+	}
+	// Top-level call outside any def: inspect surrounding code tokens within ±15 lines.
+	minLine := call.Span.Line - 15
+	maxLine := call.Span.Line + 15
+	for _, tok := range codeTokens {
+		if tok.Span.Line < minLine || tok.Span.Line > maxLine {
+			continue
+		}
+		if isAuthHintToken(tok) {
 			return true
 		}
 	}
 	return false
+}
+
+func tokensHaveAuthHint(tokens []elixirast.Token) bool {
+	for _, tok := range tokens {
+		if isAuthHintToken(tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAuthHintToken(tok elixirast.Token) bool {
+	switch tok.Kind {
+	case elixirast.TokIdent, elixirast.TokAtom, elixirast.TokKwKey, elixirast.TokAlias:
+		return elixirAuthContextHintRe.MatchString(tok.Value)
+	default:
+		return false
+	}
 }
 
 // splitLines splits content on "\n" and strips a trailing "\r" from each

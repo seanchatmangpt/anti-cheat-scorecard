@@ -430,7 +430,7 @@ func (p *parser) parseStatement(allowDecl, allowDoBlock bool) {
 			p.parseAttr()
 			return
 		}
-		if p.isWordVal(tok, "defmodule") {
+		if p.isWordVal(tok, "defmodule") || p.isWordVal(tok, "defprotocol") || p.isWordVal(tok, "defimpl") {
 			p.parseDefmodule()
 			return
 		}
@@ -592,8 +592,35 @@ func (p *parser) shouldContinueAttrLine() bool {
 }
 
 func (p *parser) parseDefmodule() {
-	startTok := p.advance() // defmodule
+	startTok := p.advance() // defmodule / defprotocol / defimpl
 	name := p.parseModuleName()
+
+	// defimpl Protocol, for: Target do ... end
+	if startTok.Value == "defimpl" && p.cur().Kind == TokComma {
+		saved := p.pos
+		p.pos++
+		p.skipNewlines()
+		if p.isKwKeyVal(p.cur(), "for") {
+			p.pos++
+			p.skipNewlines()
+			bracketDepth := 0
+			for !p.atEOF() {
+				t := p.cur()
+				if t.Kind == TokLBracket || t.Kind == TokLParen || t.Kind == TokLBrace {
+					bracketDepth++
+				} else if t.Kind == TokRBracket || t.Kind == TokRParen || t.Kind == TokRBrace {
+					if bracketDepth > 0 {
+						bracketDepth--
+					}
+				} else if bracketDepth == 0 && (t.Kind == TokComma || p.isWordVal(t, "do") || t.Kind == TokNewline) {
+					break
+				}
+				p.pos++
+			}
+		} else {
+			p.pos = saved
+		}
+	}
 
 	mod := &ModuleDef{
 		Name: name,
@@ -711,27 +738,44 @@ func (p *parser) parseDef() {
 		Span: startTok.Span,
 	}
 
+	// Parse parenthesized def header wrapper: def(ping(x), do: ...)
+	wrappedDef := false
+	if p.cur().Kind == TokLParen {
+		wrappedDef = true
+		p.advance() // '('
+		p.skipNewlines()
+	}
+
 	// Parse function name (including unquote(...) or operator def).
 	if p.isWord(p.cur()) {
 		nameStart := p.pos
 		nameTok := p.advance()
-		fn.Name = nameTok.Value
-		if nameTok.Value == "unquote" && p.cur().Kind == TokLParen {
-			p.skipBalancedRaw(TokLParen)
-			fn.Name = p.sliceRange(nameStart, p.pos)
+		// Detect infix operator definition: def a <~> b, do: ...
+		if p.cur().Kind == TokOp && p.cur().Value != "=" && p.cur().Value != "\\\\" && p.cur().Value != "->" && p.isWord(p.peek(1)) {
+			opTok := p.advance()
+			rhsTok := p.advance()
+			fn.Name = opTok.Value
+			fn.ArgsRaw = []string{nameTok.Value, rhsTok.Value}
+			fn.Arity = 2
+		} else {
+			fn.Name = nameTok.Value
+			if nameTok.Value == "unquote" && p.cur().Kind == TokLParen {
+				p.skipBalancedRaw(TokLParen)
+				fn.Name = p.sliceRange(nameStart, p.pos)
+			}
 		}
 	} else if p.cur().Kind == TokOp {
 		fn.Name = p.advance().Value
 	}
 
-	// Parse arguments: parenthesized or parenless.
-	if p.cur().Kind == TokLParen {
+	// Parse arguments: parenthesized or parenless (skip if infix op already parsed args).
+	if fn.Arity == 0 && p.cur().Kind == TokLParen {
 		args, ok := p.parseRawArgsParen()
 		if ok {
 			fn.ArgsRaw = args
 			fn.Arity = len(args)
 		}
-	} else if !p.isDefHeaderStop(p.cur()) {
+	} else if fn.Arity == 0 && !p.isDefHeaderStop(p.cur()) {
 		// Check for inline ", do:" (zero-arg) vs parenless arguments.
 		if p.cur().Kind == TokComma {
 			// zero-arg header followed by keyword options (e.g. ", do:" or ", to:")
@@ -740,6 +784,21 @@ func (p *parser) parseDef() {
 			fn.ArgsRaw = args
 			fn.Arity = len(args)
 		}
+	}
+
+	if wrappedDef && p.cur().Kind == TokComma {
+		p.advance()
+		p.skipNewlines()
+		bodyStart, bodyEnd, foundDo, endSpan := p.parseDefInlineKwOptions(fn)
+		if foundDo {
+			fn.BodyText = p.sliceRange(bodyStart, bodyEnd)
+		}
+		if p.cur().Kind == TokRParen {
+			endSpan = p.advance().Span
+		}
+		fn.Span = mergeSpan(startTok.Span, endSpan)
+		p.attachFunc(fn)
+		return
 	}
 
 	p.skipNewlines()
@@ -1032,6 +1091,29 @@ func (p *parser) parseInlineOptionExpr(sectionKind string) Span {
 		if tok.Kind == TokNewline || tok.Kind == TokSemi || tok.Kind == TokComma ||
 			p.isWordVal(tok, "end") || p.isCloser(tok) {
 			break
+		}
+		if sectionKeywords[sectionKind] && tok.Kind == TokLParen {
+			p.advance() // '('
+			p.skipNewlines()
+			for !p.atEOF() && p.cur().Kind != TokRParen {
+				p.skipSeparators()
+				if p.cur().Kind == TokRParen {
+					break
+				}
+				if p.hasArrowAhead() {
+					p.parseClause(sectionKind)
+					continue
+				}
+				before := p.pos
+				p.parseExpr(true, true)
+				if p.pos == before && !p.atEOF() {
+					p.pos++
+				}
+			}
+			if p.cur().Kind == TokRParen {
+				lastSpan = p.advance().Span
+			}
+			continue
 		}
 		if sectionKeywords[sectionKind] && p.hasArrowAhead() {
 			p.parseClause(sectionKind)
@@ -1337,7 +1419,10 @@ func (p *parser) parsePrimary(allowDoBlock, afterPipe bool) {
 	tok := p.cur()
 
 	// Control-flow blocks: try, case, cond, with, if, unless, receive, for
-	if p.isWord(tok) && controlBlockKeywords[tok.Value] {
+	// Parenthesized calls like if(cond, do: a, else: b) must parse as calls so
+	// they do not swallow sibling case clauses waiting for `do ... end`.
+	if p.isWord(tok) && controlBlockKeywords[tok.Value] &&
+		!((tok.Value == "if" || tok.Value == "unless") && p.peek(1).Kind == TokLParen) {
 		p.parseControlBlock()
 		return
 	}
@@ -1434,8 +1519,72 @@ func (p *parser) parsePrimary(allowDoBlock, afterPipe bool) {
 		return
 	}
 
+	// Extract calls from #{...} interpolation inside double-quoted strings,
+	// heredocs, and interpolating (lowercase) sigils.
+	if tok.Kind == TokString || (tok.Kind == TokSigil && tok.SigilName >= 'a' && tok.SigilName <= 'z') {
+		p.parseInterpolatedCalls(tok.Value)
+		p.advance()
+		return
+	}
+
 	// Skip literal, operator, comma, kwkey, etc.
 	p.advance()
+}
+
+func (p *parser) parseInterpolatedCalls(val string) {
+	if !strings.Contains(val, "#{") {
+		return
+	}
+	for i := 0; i < len(val)-1; i++ {
+		if val[i] == '\\' {
+			i++
+			continue
+		}
+		if val[i] == '#' && val[i+1] == '{' {
+			start := i + 2
+			depth := 1
+			j := start
+			for j < len(val) && depth > 0 {
+				ch := val[j]
+				if ch == '\\' {
+					j += 2
+					continue
+				}
+				if ch == '"' {
+					j++
+					for j < len(val) {
+						if val[j] == '\\' {
+							j += 2
+							continue
+						}
+						if val[j] == '"' {
+							j++
+							break
+						}
+						j++
+					}
+					continue
+				}
+				if ch == '{' {
+					depth++
+				} else if ch == '}' {
+					depth--
+					if depth == 0 {
+						break
+					}
+				}
+				j++
+			}
+			if depth == 0 {
+				inner := val[start:j]
+				sub := Parse(p.ast.FilePath, inner)
+				for _, c := range AllCalls(sub) {
+					p.addCall(c)
+				}
+				i = j
+			}
+		}
+	}
 }
 
 func isLiteralWord(w string) bool {

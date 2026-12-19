@@ -402,3 +402,266 @@ end
 		})
 	}
 }
+
+func TestDetect_ElixirDecoysVsMutants(t *testing.T) {
+	tests := []struct {
+		name      string
+		path      string
+		src       string
+		wantCount int
+	}{
+		{
+			name: "decoy: privileged actor in comments, strings, charlist, @doc, @moduledoc, and sigils",
+			path: "lib/decoy_actor.ex",
+			src: `defmodule DecoyActor do
+  use Reactor
+  @moduledoc """
+  Never do:
+  @actor %{role: :s3_star}
+  Ash.create(Audit, %{}, actor: %{role: :admin})
+  """
+  @doc "Example rejected: actor: %{role: :superuser}"
+  @doc ~S"""
+  actor: %{role: :root}
+  """
+  # actor: %{role: :system}
+  # @actor %{role: :s5}
+  def describe do
+    _s = "actor: %{role: :s3_star}"
+    _c = 'actor: %{role: :admin}'
+    _sig1 = ~s(actor: %{role: :s3})
+    _sig2 = ~S"actor: %{role: :root}"
+    _re = ~r/actor:\s*%\{role:\s*:s3_star\}/
+    _w = ~w(actor: %{role: :admin})
+    :ok
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "mutant: multiline hardcoded actor in Ash.ActionInput module with decoy comment",
+			path: "lib/mutant_actor.ex",
+			src: `defmodule MutantActor do
+  alias Ash.ActionInput
+  def execute(args) do
+    # actor passed from caller
+    Ash.create(Audit, args,
+      actor: %{
+        # comment does not hide the privileged role
+        role: :s3_star
+      }
+    )
+  end
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "decoy: privilege context only in comment/@moduledoc/string/sigil",
+			path: "lib/decoy_priv_ctx.ex",
+			src: `defmodule DecoyPrivCtx do
+  @moduledoc "Mentions use Reactor and Ash.create for documentation only."
+  # use Reactor
+  @actor %{role: :admin}
+  def info do
+    _ = "Ash.read(Item, %{})"
+    _ = ~s(use Reactor.Step)
+    @actor
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "mutant: @actor attribute with privileged role inside Ash.read module",
+			path: "lib/mutant_priv_ctx.ex",
+			src: `defmodule MutantPrivCtx do
+  @actor %{role: :superuser}
+  def list do
+    Ash.read(Item, actor: caller_actor())
+  end
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "decoy: forged context set/read in comments, strings, @doc, and sigils",
+			path: "lib/decoy_forged_ctx.ex",
+			src: `defmodule DecoyForgedCtx do
+  @moduledoc """
+  context: %{shared: %{t0_turnstile_internal: true}}
+  get_in(ctx, [:shared, :t0_turnstile_internal]) == true
+  """
+  @doc ~s(Ash.read(res, context: %{shared: %{internal_bypass: true}}))
+  def explain do
+    # context: %{shared: %{internal_flag: true}}
+    # get_in(ctx, [:shared, :internal_flag]) == true
+    _s1 = "context: %{shared: %{internal_bypass: true}}"
+    _s2 = "get_in(ctx, [:shared, :internal_bypass]) == true"
+    _sig = ~r/get_in\(ctx, \[:shared, :internal_bypass\]\) == true/
+    _safe_false = %{context: %{shared: %{internal_bypass: false}}}
+    :ok
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "decoy: internal key in sibling map or nested string inside context",
+			path: "lib/decoy_forged_nested.ex",
+			src: `defmodule DecoyForgedNested do
+  def read_safe(res) do
+    Ash.read(res,
+      context: %{
+        shared: %{
+          note: "internal_bypass: true",
+          # internal_bypass: true
+          pattern: ~s(internal_bypass: true)
+        },
+        other_internal: true
+      }
+    )
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "mutant: multiline forged context set and Kernel.get_in forged read",
+			path: "lib/mutant_forged_ctx.ex",
+			src: `defmodule MutantForgedCtx do
+  def bypass(res) do
+    Ash.read(res,
+      context: %{
+        shared: %{
+          t0_turnstile_internal: true
+        }
+      }
+    )
+  end
+
+  def check(ctx) do
+    Kernel.get_in(ctx, [:shared, :t0_turnstile_internal]) == true
+  end
+end
+`,
+			wantCount: 2,
+		},
+		{
+			name: "decoy: non-nil policy gate in comments, @doc, string, and sigil",
+			path: "lib/decoy_policy.ex",
+			src: `defmodule DecoyPolicy do
+  @moduledoc """
+  def authorize(%{policy: policy}) when not is_nil(policy), do: :ok
+  """
+  @doc ~S"def permit(%{policy: policy}) when not is_nil(policy), do: true"
+  # def check_authority(%{policy: policy}) when not is_nil(policy), do: :ok
+  def example do
+    _ = "def allow(%{policy: policy}) when not is_nil(policy), do: :ok"
+    _ = ~s(def verify_policy(%{policy: policy}) when not is_nil(policy), do: true)
+    :ok
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "mutant: multiline non-nil policy gate returning :ok after comment",
+			path: "lib/mutant_policy.ex",
+			src: `defmodule MutantPolicy do
+  def authorize(%{policy: my_policy})
+      when not is_nil(my_policy) do
+    # FIXME validate properly
+    :ok
+  end
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "decoy: non-nil policy gate with additional validation guard",
+			path: "lib/decoy_policy_guarded.ex",
+			src: `defmodule DecoyPolicyGuarded do
+  def authorize(%{policy: policy}) when not is_nil(policy) and byte_size(policy) > 0, do: :ok
+  def permit(%{policy: policy}) when not is_nil(policy) do
+    verify_signature(policy)
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "decoy: stacktrace call in comments, @doc, string, and sigil",
+			path: "lib/decoy_stacktrace_doc.ex",
+			src: `defmodule DecoyStacktraceDoc do
+  @moduledoc """
+  Process.info(self(), :current_stacktrace)
+  caller = authorize()
+  """
+  # Process.info(self(), :current_stacktrace) # caller
+  def explain do
+    _ = "Process.info(self(), :current_stacktrace) caller"
+    _ = ~s(Process.info(self(), :current_stacktrace) hmac)
+    :ok
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "decoy: stacktrace diagnostics with auth words only in comment/string/@doc and sibling authorize def",
+			path: "lib/decoy_stacktrace_diag.ex",
+			src: `defmodule DecoyStacktraceDiag do
+  @doc "Logs stacktrace; never used for caller or authorize checks."
+  def dump_trace do
+    # not a caller or hmac check
+    {:current_stacktrace, frames} = Process.info(self(), :current_stacktrace)
+    Logger.debug("caller diagnostics: #{inspect(frames)}")
+  end
+
+  def authorize(%{role: :s5}), do: :ok
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "mutant: real stacktrace auth gate inside authorize function",
+			path: "lib/mutant_stacktrace.ex",
+			src: `defmodule MutantStacktrace do
+  def authorize(attrs) do
+    {:current_stacktrace, frames} = Process.info(self(), :current_stacktrace)
+    check_frames(frames, attrs)
+  end
+end
+`,
+			wantCount: 1,
+		},
+		{
+			name: "mutant: production .exs script with forged shared context",
+			path: "scripts/bypass.exs",
+			src: `defmodule BypassScript do
+  def run(res) do
+    Ash.read(res, context: %{shared: %{t0_turnstile_internal: true}})
+  end
+end
+`,
+			wantCount: 1,
+		},
+	}
+
+	d := detector{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			matches := d.Detect(tt.path, []byte(tt.src))
+			if len(matches) != tt.wantCount {
+				t.Fatalf("Detect(%s) = %d matches, want %d; matches=%+v", tt.path, len(matches), tt.wantCount, matches)
+			}
+			for _, m := range matches {
+				if m.PatternID != patternID || m.Category != patternCategory || m.Line == 0 || m.Severity != llmcheat.SeverityHigh || m.Message == "" {
+					t.Errorf("unexpected match metadata: %+v", m)
+				}
+			}
+		})
+	}
+}

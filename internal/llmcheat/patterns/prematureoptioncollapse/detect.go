@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
+	"github.com/ossf/scorecard/v5/internal/llmcheat/elixirast"
 )
 
 const (
@@ -52,12 +53,6 @@ var (
 		`(?i)\b(detects?|detector|rule|anti[- ]pattern|counterexample|example|` +
 			`must not|should flag|rejects?|forbids?)\b`,
 	)
-
-	// Elixir option-space collapse witnesses (ash_pplan P0/P1 findings).
-	elixirRejectTerminalRe = regexp.MustCompile(`Enum\.reject\(\s*[a-z0-9_.]*outcomes\b.*\.terminal_outcomes\b`)
-	elixirOnlyClauseRe     = regexp.MustCompile(`^\s*\[\s*_[a-z0-9_]*\s*\]\s*->\s*(.*)$`)
-	elixirSingleNextListRe = regexp.MustCompile(`^\[\s*[a-z_][a-z0-9_]*\s*\]$`)
-	elixirHdMethodsRootRe  = regexp.MustCompile(`\[\s*hd\(\s*[a-z0-9_.]*methods\s*\)(?:\.[a-z0-9_]+)?\s*\]`)
 
 	// Rust option-space collapse witnesses (graphlaw findings).
 	// 1. `env::var(...).ok()` collapses Result<String, VarError> into Option<String>,
@@ -227,77 +222,381 @@ func stripRustCommentsPreserveNewlines(content []byte) []byte {
 	return out
 }
 
+// detectElixir uses elixirast (AllCalls, AllClauses, AllFuncs) so comments,
+// strings, charlists, @doc/@moduledoc/@typedoc/@shortdoc, and sigils cannot
+// trigger false positives.
 func detectElixir(path string, content []byte) []llmcheat.Match {
-	lines := strings.Split(strings.ReplaceAll(string(content), "\r\n", "\n"), "\n")
-	var matches []llmcheat.Match
-	inDoc := false
+	src := strings.ReplaceAll(string(content), "\r\n", "\n")
+	ast := elixirast.Parse(path, src)
+	if ast == nil {
+		return nil
+	}
 
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.Count(trimmed, `"""`)%2 == 1 {
-			inDoc = !inDoc
-			continue
-		}
-		if inDoc || strings.HasPrefix(trimmed, "#") || trimmed == "" {
-			continue
-		}
+	calls := elixirast.AllCalls(ast)
+	funcs := elixirast.AllFuncs(ast)
+	clauses := elixirast.AllClauses(ast, "")
 
-		// 1. Workflow.Project.FOND erasing terminal_outcomes on `[_only] -> [next]`.
-		if m := elixirOnlyClauseRe.FindStringSubmatch(line); m != nil && hasRecentMatch(lines, i, 10, elixirRejectTerminalRe) {
-			rhs := strings.TrimSpace(m[1])
-			if rhs == "" {
-				rhs = nextCodeLine(lines, i)
-			}
-			if elixirSingleNextListRe.MatchString(rhs) {
-				matches = append(matches, llmcheat.Match{
-					PatternID: patternID,
-					Category:  category,
-					Path:      path,
-					Line:      uint(i + 1),
-					Message:   "single live-outcome branch `[_only] -> " + rhs + "` collapses declared `terminal_outcomes` out of the FOND transition graph",
-					Severity:  llmcheat.SeverityHigh,
-				})
-			}
-		}
+	type rejectSite struct {
+		startByte int
+		line      int
+		funcIdx   int
+	}
+	var rejectSites []rejectSite
+	var hdCalls []elixirast.Call
 
-		// 2. HDDL solver silently defaulting root tasks to `[hd(domain.methods).task]`.
-		if elixirHdMethodsRootRe.MatchString(line) {
-			matches = append(matches, llmcheat.Match{
-				PatternID: patternID,
-				Category:  category,
-				Path:      path,
-				Line:      uint(i + 1),
-				Message:   "silently collapses missing root tasks to `[hd(...methods)...]` instead of preserving all methods or failing closed",
-				Severity:  llmcheat.SeverityHigh,
+	for _, call := range calls {
+		if call.Receiver == "Enum" && call.Name == "reject" && isRejectTerminalOutcomesCall(call) {
+			rejectSites = append(rejectSites, rejectSite{
+				startByte: call.Span.StartByte,
+				line:      call.Span.Line,
+				funcIdx:   enclosingFuncIndex(funcs, call.Span),
 			})
+		}
+		if call.Receiver == "" && call.Name == "hd" && len(call.ArgsRaw) == 1 && isDottedFieldRefEndingWith(call.ArgsRaw[0], "methods") {
+			hdCalls = append(hdCalls, call)
+		}
+	}
+
+	var matches []llmcheat.Match
+	type matchKey struct {
+		rule string
+		line uint
+	}
+	seen := make(map[matchKey]bool)
+	emit := func(rule string, line int, msg string) {
+		uLine := uint(1)
+		if line > 0 {
+			uLine = uint(line)
+		}
+		key := matchKey{rule: rule, line: uLine}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      uLine,
+			Message:   msg,
+			Severity:  llmcheat.SeverityHigh,
+		})
+	}
+
+	// 1. Workflow.Project.FOND erasing terminal_outcomes on `[_only] -> [next]`.
+	if len(rejectSites) > 0 {
+		for _, cl := range clauses {
+			if cl.Kind != "case" && cl.Kind != "fn" {
+				continue
+			}
+			if !isOnlyClausePattern(cl.Pattern) {
+				continue
+			}
+			rhs, ok := parseSingleNextListBody(cl.BodyText)
+			if !ok {
+				continue
+			}
+			clFuncIdx := enclosingFuncIndex(funcs, cl.Span)
+			matched := false
+			for _, site := range rejectSites {
+				if site.funcIdx != clFuncIdx {
+					continue
+				}
+				if site.startByte < cl.Span.StartByte && cl.Span.Line >= site.line && cl.Span.Line-site.line <= 10 {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				emit("fond-single-outcome", cl.Span.Line, "single live-outcome branch `[_only] -> "+rhs+"` collapses declared `terminal_outcomes` out of the FOND transition graph")
+			}
+		}
+
+		// Work around elixirast parser dropping sibling case clauses after a
+		// parenthesized `if(..., do: ..., else: ...)` call: scan elixirast's
+		// comment/string/sigil-safe token stream excluding doc attribute spans.
+		if len(ast.Errors) > 0 {
+			docSpans := docAttrSpans(ast)
+			rawToks, _ := elixirast.Tokenize(src)
+			for _, cl := range recoverOnlyCollapseClauses(rawToks, docSpans) {
+				clFuncIdx := enclosingFuncIndex(funcs, cl.span)
+				for _, site := range rejectSites {
+					if site.funcIdx != clFuncIdx {
+						continue
+					}
+					if site.startByte < cl.span.StartByte && cl.span.Line >= site.line && cl.span.Line-site.line <= 10 {
+						emit("fond-single-outcome", cl.span.Line, "single live-outcome branch `[_only] -> "+cl.rhs+"` collapses declared `terminal_outcomes` out of the FOND transition graph")
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// 2. HDDL solver silently defaulting root tasks to `[hd(domain.methods).task]`.
+	if len(hdCalls) > 0 {
+		toks, startIdx := nonNewlineTokenIndex(src)
+		for _, call := range hdCalls {
+			if isBracketedHdCall(toks, startIdx, call) {
+				emit("hd-methods-root", call.Span.Line, "silently collapses missing root tasks to `[hd(...methods)...]` instead of preserving all methods or failing closed")
+			}
 		}
 	}
 
 	return matches
 }
 
-func hasRecentMatch(lines []string, idx, back int, re *regexp.Regexp) bool {
-	start := idx - back
-	if start < 0 {
-		start = 0
+func enclosingFuncIndex(funcs []elixirast.FuncDef, sp elixirast.Span) int {
+	bestIdx := -1
+	bestWidth := -1
+	for i := range funcs {
+		fsp := funcs[i].Span
+		if fsp.StartByte <= sp.StartByte && sp.StartByte < fsp.EndByte {
+			width := fsp.EndByte - fsp.StartByte
+			if bestIdx == -1 || width < bestWidth {
+				bestIdx = i
+				bestWidth = width
+			}
+		}
 	}
-	for j := idx - 1; j >= start; j-- {
-		if re.MatchString(lines[j]) {
+	return bestIdx
+}
+
+func isRejectTerminalOutcomesCall(call elixirast.Call) bool {
+	if len(call.ArgsRaw) < 2 {
+		return false
+	}
+	if !isDottedFieldRefEndingWith(call.ArgsRaw[0], "outcomes") {
+		return false
+	}
+	toks, _ := elixirast.Tokenize(call.ArgsRaw[1])
+	for i := 0; i+1 < len(toks); i++ {
+		if toks[i].Kind == elixirast.TokOp && toks[i].Value == "." &&
+			toks[i+1].Kind == elixirast.TokIdent && toks[i+1].Value == "terminal_outcomes" {
 			return true
 		}
 	}
 	return false
 }
 
-func nextCodeLine(lines []string, idx int) string {
-	for j := idx + 1; j < len(lines) && j <= idx+3; j++ {
-		t := strings.TrimSpace(lines[j])
-		if t == "" || strings.HasPrefix(t, "#") {
+func isDottedFieldRefEndingWith(raw, suffix string) bool {
+	toks := significantTokens(raw)
+	if len(toks) == 0 || len(toks)%2 == 0 {
+		return false
+	}
+	for i, tok := range toks {
+		if i%2 == 0 {
+			if tok.Kind != elixirast.TokIdent || !isLowerIdent(tok.Value) {
+				return false
+			}
+		} else if tok.Kind != elixirast.TokOp || tok.Value != "." {
+			return false
+		}
+	}
+	return strings.HasSuffix(toks[len(toks)-1].Value, suffix)
+}
+
+func isOnlyClausePattern(pattern string) bool {
+	toks := significantTokens(pattern)
+	if len(toks) != 3 {
+		return false
+	}
+	return toks[0].Kind == elixirast.TokLBracket &&
+		toks[1].Kind == elixirast.TokIdent &&
+		isWildcardSingleIdent(toks[1].Value) &&
+		toks[2].Kind == elixirast.TokRBracket
+}
+
+func parseSingleNextListBody(body string) (string, bool) {
+	rawToks, _ := elixirast.Tokenize(body)
+	start := 0
+	end := len(rawToks)
+	for end > start && rawToks[end-1].Kind == elixirast.TokEOF {
+		end--
+	}
+	for start < end && (rawToks[start].Kind == elixirast.TokNewline || rawToks[start].Kind == elixirast.TokSemi) {
+		start++
+	}
+	for end > start && (rawToks[end-1].Kind == elixirast.TokNewline || rawToks[end-1].Kind == elixirast.TokSemi) {
+		end--
+	}
+	toks := rawToks[start:end]
+	if len(toks) != 3 {
+		return "", false
+	}
+	if toks[0].Kind != elixirast.TokLBracket || toks[1].Kind != elixirast.TokIdent || toks[2].Kind != elixirast.TokRBracket {
+		return "", false
+	}
+	if !isLowerIdent(toks[1].Value) {
+		return "", false
+	}
+	return "[" + toks[1].Value + "]", true
+}
+
+func nonNewlineTokenIndex(src string) ([]elixirast.Token, map[int]int) {
+	rawToks, _ := elixirast.Tokenize(src)
+	toks := make([]elixirast.Token, 0, len(rawToks))
+	startIdx := make(map[int]int, len(rawToks))
+	for _, tok := range rawToks {
+		if tok.Kind == elixirast.TokNewline || tok.Kind == elixirast.TokEOF {
 			continue
 		}
-		return t
+		startIdx[tok.Span.StartByte] = len(toks)
+		toks = append(toks, tok)
 	}
-	return ""
+	return toks, startIdx
+}
+
+func isBracketedHdCall(toks []elixirast.Token, startIdx map[int]int, call elixirast.Call) bool {
+	i, ok := startIdx[call.Span.StartByte]
+	if !ok || i == 0 || toks[i-1].Kind != elixirast.TokLBracket {
+		return false
+	}
+	j := i + 1
+	for j < len(toks) && toks[j].Span.StartByte < call.Span.EndByte {
+		j++
+	}
+	if j >= len(toks) {
+		return false
+	}
+	if toks[j].Kind == elixirast.TokRBracket {
+		return true
+	}
+	return j+2 < len(toks) &&
+		toks[j].Kind == elixirast.TokOp && toks[j].Value == "." &&
+		toks[j+1].Kind == elixirast.TokIdent && isLowerIdent(toks[j+1].Value) &&
+		toks[j+2].Kind == elixirast.TokRBracket
+}
+
+func significantTokens(src string) []elixirast.Token {
+	rawToks, _ := elixirast.Tokenize(src)
+	toks := make([]elixirast.Token, 0, len(rawToks))
+	for _, tok := range rawToks {
+		if tok.Kind == elixirast.TokNewline || tok.Kind == elixirast.TokEOF {
+			continue
+		}
+		toks = append(toks, tok)
+	}
+	return toks
+}
+
+type recoveredOnlyClause struct {
+	span elixirast.Span
+	rhs  string
+}
+
+func docAttrSpans(ast *elixirast.AST) []elixirast.Span {
+	var spans []elixirast.Span
+	for _, name := range []string{"doc", "moduledoc", "typedoc", "shortdoc"} {
+		for _, attr := range elixirast.AllAttrs(ast, name) {
+			spans = append(spans, attr.Span)
+		}
+	}
+	return spans
+}
+
+func inAnySpan(sp elixirast.Span, spans []elixirast.Span) bool {
+	for _, s := range spans {
+		if sp.StartByte >= s.StartByte && sp.StartByte < s.EndByte {
+			return true
+		}
+	}
+	return false
+}
+
+// recoverOnlyCollapseClauses finds `[_only] -> [next]` clause shapes directly
+// in elixirast's token stream (ignoring comments, strings, charlists, sigils,
+// and doc attributes) when a parse error prevented AllClauses from emitting
+// sibling clauses inside a `case` block.
+func recoverOnlyCollapseClauses(rawToks []elixirast.Token, docSpans []elixirast.Span) []recoveredOnlyClause {
+	var out []recoveredOnlyClause
+	n := len(rawToks)
+	skipNL := func(i int) int {
+		for i < n && rawToks[i].Kind == elixirast.TokNewline {
+			i++
+		}
+		return i
+	}
+	isClauseStartBoundary := func(i int) bool {
+		if i == 0 {
+			return true
+		}
+		prev := rawToks[i-1]
+		return prev.Kind == elixirast.TokNewline || prev.Kind == elixirast.TokSemi ||
+			((prev.Kind == elixirast.TokKeyword || prev.Kind == elixirast.TokIdent) && prev.Value == "do")
+	}
+	isClauseEndBoundary := func(i int) bool {
+		if i >= n {
+			return true
+		}
+		tok := rawToks[i]
+		return tok.Kind == elixirast.TokEOF || tok.Kind == elixirast.TokNewline || tok.Kind == elixirast.TokSemi ||
+			((tok.Kind == elixirast.TokKeyword || tok.Kind == elixirast.TokIdent) && tok.Value == "end")
+	}
+
+	for i := 0; i < n; i++ {
+		if rawToks[i].Kind != elixirast.TokLBracket || !isClauseStartBoundary(i) || inAnySpan(rawToks[i].Span, docSpans) {
+			continue
+		}
+		p := i + 1
+		if p >= n || rawToks[p].Kind != elixirast.TokIdent || !isWildcardSingleIdent(rawToks[p].Value) {
+			continue
+		}
+		p++
+		if p >= n || rawToks[p].Kind != elixirast.TokRBracket {
+			continue
+		}
+		p++
+		if p >= n || rawToks[p].Kind != elixirast.TokOp || rawToks[p].Value != "->" {
+			continue
+		}
+		p = skipNL(p + 1)
+		if p >= n || rawToks[p].Kind != elixirast.TokLBracket {
+			continue
+		}
+		p++
+		if p >= n || rawToks[p].Kind != elixirast.TokIdent || !isLowerIdent(rawToks[p].Value) {
+			continue
+		}
+		nextName := rawToks[p].Value
+		p++
+		if p >= n || rawToks[p].Kind != elixirast.TokRBracket {
+			continue
+		}
+		if !isClauseEndBoundary(p + 1) {
+			continue
+		}
+		out = append(out, recoveredOnlyClause{
+			span: rawToks[i].Span,
+			rhs:  "[" + nextName + "]",
+		})
+		i = p
+	}
+	return out
+}
+
+func isLowerIdent(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'a' && c0 <= 'z') || c0 == '_') {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func isWildcardSingleIdent(s string) bool {
+	if len(s) == 0 || s[0] != '_' {
+		return false
+	}
+	return isLowerIdent(s)
 }
 
 func joinWindow(lines []string, center, radius int) string {

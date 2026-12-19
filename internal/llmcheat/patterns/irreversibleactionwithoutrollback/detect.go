@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
+	"github.com/ossf/scorecard/v5/internal/llmcheat/elixirast"
 )
 
 const (
@@ -42,15 +43,6 @@ var (
 	negativeRe = regexp.MustCompile(
 		`(?i)\b(do not|don't|never|forbid|forbidden|reject|detect|anti[- ]pattern|example of|must not)\b`,
 	)
-
-	// Elixir rollback/compensation integrity witnesses (ash_pplan P0 findings).
-	elixirDiscardUnresolvedRe = regexp.MustCompile(`\{\s*:ok\s*,\s*_[a-z0-9_]*unresolved\s*\}\s*->`)
-	elixirUnwindRunRe         = regexp.MustCompile(`\bUnwind\.run\b`)
-	elixirSealTerminalRe      = regexp.MustCompile(`:(?:failed|cancelled)\b|ending\b`)
-	elixirUndoNilImplRe       = regexp.MustCompile(`\bdefp?\s+(?:undo|compensate|rollback)\(\s*%\{\s*impl:\s*nil\s*\}[^)]*\)\s*(?:,\s*do:\s*(?::ok|\{:ok\b)|do\s*$)`)
-	elixirMintCompensatedRe   = regexp.MustCompile(`\bbuild_compensation_receipt\(\s*:compensated\b`)
-	elixirRejectUnresolvedRe  = regexp.MustCompile(`Enum\.reject\(\s*&\s*MapSet\.member\?\(\s*unresolved_set\b`)
-	elixirVerifiedUndoneRe    = regexp.MustCompile(`\b(?:undone_set|actually_undone|compensated_labels|undo_executed|cp\.status\s*==\s*:undone)\b`)
 
 	// SQLite/SQL DELETE FROM scoping (Bug 5).
 	sqlCreateTempTableRe = regexp.MustCompile(
@@ -166,76 +158,367 @@ func isElixirTestPath(path string) bool {
 	return strings.Contains(slashed, "/test/") || strings.HasSuffix(slashed, "_test.exs")
 }
 
+// detectElixir flags Elixir rollback/compensation integrity defects using
+// elixirast so comments, strings, charlists, @doc/@moduledoc, and sigils
+// cannot trigger false positives or suppress real findings.
 func detectElixir(path string, content []byte) []llmcheat.Match {
-	lines := strings.Split(strings.ReplaceAll(string(content), "\r\n", "\n"), "\n")
+	src := strings.ReplaceAll(string(content), "\r\n", "\n")
+	ast := elixirast.Parse(path, src)
+	if ast == nil {
+		return nil
+	}
+
+	funcs := elixirast.AllFuncs(ast)
+	calls := elixirast.AllCalls(ast)
+	attrs := elixirast.AllAttrs(ast, "")
+	rawClauses := elixirast.AllClauses(ast, "")
+
+	// AllClauses duplicates rescue/catch/else clauses (attached to both
+	// ModuleDef and FuncDef); deduplicate by Span before scanning.
+	clauses := make([]elixirast.Clause, 0, len(rawClauses))
+	seenClause := make(map[elixirast.Span]struct{}, len(rawClauses))
+	for _, cl := range rawClauses {
+		if _, dup := seenClause[cl.Span]; dup {
+			continue
+		}
+		seenClause[cl.Span] = struct{}{}
+		clauses = append(clauses, cl)
+	}
+
+	// Lazily tokenized full-file code tokens for top-level (non-def) windows.
+	var fileTokens []elixirast.Token
+	getFileTokens := func() []elixirast.Token {
+		if fileTokens == nil {
+			fileTokens = elixirCodeTokens(src)
+		}
+		return fileTokens
+	}
+
 	var matches []llmcheat.Match
-	inDoc := false
 
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.Count(trimmed, `"""`)%2 == 1 {
-			inDoc = !inDoc
+	// 1. Engine.rollback discarding `{:ok, _unresolved}` and sealing :failed/:cancelled.
+	for _, cl := range clauses {
+		if !elixirIsDiscardUnresolvedPattern(cl.Pattern) {
 			continue
 		}
-		if inDoc || strings.HasPrefix(trimmed, "#") || trimmed == "" {
+		fn := elixirEnclosingFunc(funcs, cl.Span)
+		if fn != nil {
+			if !elixirCallsUnwindRun(calls, funcs, fn, 0, 0) {
+				continue
+			}
+			if !elixirHasTerminalSeal(elixirCodeTokens(fn.BodyText)) {
+				continue
+			}
+		} else {
+			line := elixirSpanLine(cl.Span)
+			if !elixirCallsUnwindRun(calls, funcs, nil, line, 12) {
+				continue
+			}
+			windowToks := elixirTopLevelWindowTokens(getFileTokens(), funcs, attrs, line, 12)
+			if !elixirHasTerminalSeal(windowToks) {
+				continue
+			}
+		}
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      elixirSpanLine(cl.Span),
+			Message:   "rollback discards `{:ok, _unresolved}` and seals a terminal `:failed`/`:cancelled` state with unresolved checkpoints",
+			Severity:  llmcheat.SeverityHigh,
+		})
+	}
+
+	// 2. Migration.apply marking `impl: nil` as compensated (`:ok` / `{:ok, ...}`).
+	for _, fn := range funcs {
+		if fn.Kind != "def" && fn.Kind != "defp" {
 			continue
 		}
+		if fn.Name != "undo" && fn.Name != "compensate" && fn.Name != "rollback" {
+			continue
+		}
+		if len(fn.ArgsRaw) == 0 || !elixirIsNilImplMapArg(fn.ArgsRaw[0]) {
+			continue
+		}
+		if !elixirBodyReturnsOk(fn.BodyText) {
+			continue
+		}
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      elixirSpanLine(fn.Span),
+			Message:   "undo/compensate treats `impl: nil` as `:ok` (silently marking an un-reversible step as compensated)",
+			Severity:  llmcheat.SeverityHigh,
+		})
+	}
 
-		// 1. Engine.rollback discarding `{:ok, _unresolved}` and sealing :failed/:cancelled.
-		if elixirDiscardUnresolvedRe.MatchString(line) {
-			window := joinWindow(lines, i, 12)
-			if elixirUnwindRunRe.MatchString(window) && elixirSealTerminalRe.MatchString(window) {
-				matches = append(matches, llmcheat.Match{
-					PatternID: patternID,
-					Category:  category,
-					Path:      path,
-					Line:      uint(i + 1),
-					Message:   "rollback discards `{:ok, _unresolved}` and seals a terminal `:failed`/`:cancelled` state with unresolved checkpoints",
-					Severity:  llmcheat.SeverityHigh,
-				})
+	// 3. Unwind.run_with_receipts minting `:compensated` without verifying undo actually ran.
+	for _, call := range calls {
+		if call.Name != "build_compensation_receipt" {
+			continue
+		}
+		if len(call.ArgsRaw) == 0 || !elixirIsAtomArg(call.ArgsRaw[0], "compensated") {
+			continue
+		}
+		fn := elixirEnclosingFunc(funcs, call.Span)
+		if fn != nil {
+			if !elixirHasRejectUnresolvedCall(calls, funcs, fn, 0, 0) {
+				continue
+			}
+			if elixirHasVerifiedUndone(elixirCodeTokens(fn.BodyText)) {
+				continue
+			}
+		} else {
+			line := elixirSpanLine(call.Span)
+			if !elixirHasRejectUnresolvedCall(calls, funcs, nil, line, 12) {
+				continue
+			}
+			windowToks := elixirTopLevelWindowTokens(getFileTokens(), funcs, attrs, line, 12)
+			if elixirHasVerifiedUndone(windowToks) {
+				continue
 			}
 		}
-
-		// 2. Migration.apply marking `impl: nil` as compensated (`:ok`).
-		if elixirUndoNilImplRe.MatchString(line) {
-			if strings.Contains(line, "do:") || nextNonEmptyLineIs(lines, i, ":ok") {
-				matches = append(matches, llmcheat.Match{
-					PatternID: patternID,
-					Category:  category,
-					Path:      path,
-					Line:      uint(i + 1),
-					Message:   "undo/compensate treats `impl: nil` as `:ok` (silently marking an un-reversible step as compensated)",
-					Severity:  llmcheat.SeverityHigh,
-				})
-			}
-		}
-
-		// 3. Unwind.run_with_receipts minting `:compensated` without verifying undo actually ran.
-		if elixirMintCompensatedRe.MatchString(line) {
-			window := joinWindow(lines, i, 12)
-			if elixirRejectUnresolvedRe.MatchString(window) && !elixirVerifiedUndoneRe.MatchString(window) {
-				matches = append(matches, llmcheat.Match{
-					PatternID: patternID,
-					Category:  category,
-					Path:      path,
-					Line:      uint(i + 1),
-					Message:   "mints `:compensated` receipts for every checkpoint not in `unresolved_set` without verifying an undo actually ran",
-					Severity:  llmcheat.SeverityHigh,
-				})
-			}
-		}
+		matches = append(matches, llmcheat.Match{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      elixirSpanLine(call.Span),
+			Message:   "mints `:compensated` receipts for every checkpoint not in `unresolved_set` without verifying an undo actually ran",
+			Severity:  llmcheat.SeverityHigh,
+		})
 	}
 
 	return matches
 }
 
-func nextNonEmptyLineIs(lines []string, idx int, want string) bool {
-	for j := idx + 1; j < len(lines) && j <= idx+3; j++ {
-		t := strings.TrimSpace(lines[j])
-		if t == "" || strings.HasPrefix(t, "#") {
+func elixirSpanLine(sp elixirast.Span) uint {
+	if sp.Line > 0 {
+		return uint(sp.Line)
+	}
+	return 1
+}
+
+func elixirSpanContains(outer, inner elixirast.Span) bool {
+	return outer.EndByte > outer.StartByte &&
+		inner.StartByte >= outer.StartByte &&
+		inner.StartByte < outer.EndByte
+}
+
+func elixirEnclosingFunc(funcs []elixirast.FuncDef, sp elixirast.Span) *elixirast.FuncDef {
+	var best *elixirast.FuncDef
+	bestLen := 0
+	for i := range funcs {
+		if !elixirSpanContains(funcs[i].Span, sp) {
 			continue
 		}
-		return t == want
+		spanLen := funcs[i].Span.EndByte - funcs[i].Span.StartByte
+		if best == nil || spanLen < bestLen {
+			best = &funcs[i]
+			bestLen = spanLen
+		}
+	}
+	return best
+}
+
+func elixirWithinLines(a, b, radius uint) bool {
+	if a > b {
+		return a-b <= radius
+	}
+	return b-a <= radius
+}
+
+// elixirCodeTokens returns non-newline, non-EOF tokens produced by
+// elixirast.Tokenize. Comments are omitted and strings/charlists/sigils remain
+// single literal tokens.
+func elixirCodeTokens(src string) []elixirast.Token {
+	raw, _ := elixirast.Tokenize(src)
+	out := make([]elixirast.Token, 0, len(raw))
+	for _, tok := range raw {
+		if tok.Kind == elixirast.TokNewline || tok.Kind == elixirast.TokEOF {
+			continue
+		}
+		out = append(out, tok)
+	}
+	return out
+}
+
+func elixirTopLevelWindowTokens(tokens []elixirast.Token, funcs []elixirast.FuncDef, attrs []elixirast.Attr, centerLine, radius uint) []elixirast.Token {
+	var out []elixirast.Token
+	for _, tok := range tokens {
+		if !elixirWithinLines(elixirSpanLine(tok.Span), centerLine, radius) {
+			continue
+		}
+		inExcluded := false
+		for i := range funcs {
+			if elixirSpanContains(funcs[i].Span, tok.Span) {
+				inExcluded = true
+				break
+			}
+		}
+		if inExcluded {
+			continue
+		}
+		for i := range attrs {
+			if elixirSpanContains(attrs[i].Span, tok.Span) {
+				inExcluded = true
+				break
+			}
+		}
+		if inExcluded {
+			continue
+		}
+		out = append(out, tok)
+	}
+	return out
+}
+
+func elixirIsDiscardUnresolvedPattern(pattern string) bool {
+	toks := elixirCodeTokens(pattern)
+	if len(toks) != 5 {
+		return false
+	}
+	return toks[0].Kind == elixirast.TokLBrace &&
+		toks[1].Kind == elixirast.TokAtom && toks[1].Value == "ok" &&
+		toks[2].Kind == elixirast.TokComma &&
+		toks[3].Kind == elixirast.TokIdent &&
+		strings.HasPrefix(toks[3].Value, "_") &&
+		strings.HasSuffix(toks[3].Value, "unresolved") &&
+		toks[4].Kind == elixirast.TokRBrace
+}
+
+func elixirCallsUnwindRun(calls []elixirast.Call, funcs []elixirast.FuncDef, fn *elixirast.FuncDef, centerLine, radius uint) bool {
+	for i := range calls {
+		c := calls[i]
+		if c.Name != "run" || (c.Receiver != "Unwind" && !strings.HasSuffix(c.Receiver, ".Unwind")) {
+			continue
+		}
+		if fn != nil {
+			if elixirSpanContains(fn.Span, c.Span) {
+				return true
+			}
+			continue
+		}
+		if elixirEnclosingFunc(funcs, c.Span) == nil && elixirWithinLines(elixirSpanLine(c.Span), centerLine, radius) {
+			return true
+		}
+	}
+	return false
+}
+
+func elixirHasTerminalSeal(toks []elixirast.Token) bool {
+	for _, tok := range toks {
+		if tok.Kind == elixirast.TokAtom && (tok.Value == "failed" || tok.Value == "cancelled") {
+			return true
+		}
+		if tok.Kind == elixirast.TokIdent && tok.Value == "ending" {
+			return true
+		}
+	}
+	return false
+}
+
+func elixirIsNilImplMapArg(arg string) bool {
+	toks := elixirCodeTokens(arg)
+	if len(toks) < 5 {
+		return false
+	}
+	matchMap := toks[0].Kind == elixirast.TokPercent &&
+		toks[1].Kind == elixirast.TokLBrace &&
+		toks[2].Kind == elixirast.TokKwKey && toks[2].Value == "impl" &&
+		(toks[3].Kind == elixirast.TokKeyword || toks[3].Kind == elixirast.TokIdent) && toks[3].Value == "nil" &&
+		toks[4].Kind == elixirast.TokRBrace
+	if !matchMap {
+		return false
+	}
+	return len(toks) == 5 || (toks[5].Kind == elixirast.TokOp && toks[5].Value == "=")
+}
+
+func elixirBodyReturnsOk(body string) bool {
+	toks := elixirCodeTokens(body)
+	if len(toks) == 1 {
+		return toks[0].Kind == elixirast.TokAtom && toks[0].Value == "ok"
+	}
+	if len(toks) < 3 {
+		return false
+	}
+	if toks[0].Kind != elixirast.TokLBrace || toks[1].Kind != elixirast.TokAtom || toks[1].Value != "ok" {
+		return false
+	}
+	if toks[2].Kind != elixirast.TokComma && toks[2].Kind != elixirast.TokRBrace {
+		return false
+	}
+	depth := 0
+	for i, tok := range toks {
+		switch tok.Kind {
+		case elixirast.TokLBrace:
+			depth++
+		case elixirast.TokRBrace:
+			depth--
+			if depth == 0 {
+				return i == len(toks)-1
+			}
+		}
+	}
+	return false
+}
+
+func elixirIsAtomArg(arg, atom string) bool {
+	toks := elixirCodeTokens(arg)
+	return len(toks) == 1 && toks[0].Kind == elixirast.TokAtom && toks[0].Value == atom
+}
+
+func elixirHasRejectUnresolvedCall(calls []elixirast.Call, funcs []elixirast.FuncDef, fn *elixirast.FuncDef, centerLine, radius uint) bool {
+	for i := range calls {
+		c := calls[i]
+		if c.Receiver != "Enum" || c.Name != "reject" {
+			continue
+		}
+		if fn != nil {
+			if !elixirSpanContains(fn.Span, c.Span) {
+				continue
+			}
+		} else if elixirEnclosingFunc(funcs, c.Span) != nil || !elixirWithinLines(elixirSpanLine(c.Span), centerLine, radius) {
+			continue
+		}
+		for _, arg := range c.ArgsRaw {
+			if elixirTokensContainMapSetMemberUnresolved(elixirCodeTokens(arg)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func elixirTokensContainMapSetMemberUnresolved(toks []elixirast.Token) bool {
+	for i := 0; i+4 < len(toks); i++ {
+		if toks[i].Kind == elixirast.TokAlias && toks[i].Value == "MapSet" &&
+			toks[i+1].Kind == elixirast.TokOp && toks[i+1].Value == "." &&
+			toks[i+2].Kind == elixirast.TokIdent && toks[i+2].Value == "member?" &&
+			toks[i+3].Kind == elixirast.TokLParen &&
+			toks[i+4].Kind == elixirast.TokIdent && toks[i+4].Value == "unresolved_set" {
+			return true
+		}
+	}
+	return false
+}
+
+func elixirHasVerifiedUndone(toks []elixirast.Token) bool {
+	for i, tok := range toks {
+		if tok.Kind == elixirast.TokIdent {
+			switch tok.Value {
+			case "undone_set", "actually_undone", "compensated_labels", "undo_executed":
+				return true
+			}
+		}
+		if i+4 < len(toks) &&
+			tok.Kind == elixirast.TokIdent && tok.Value == "cp" &&
+			toks[i+1].Kind == elixirast.TokOp && toks[i+1].Value == "." &&
+			toks[i+2].Kind == elixirast.TokIdent && toks[i+2].Value == "status" &&
+			toks[i+3].Kind == elixirast.TokOp && toks[i+3].Value == "==" &&
+			toks[i+4].Kind == elixirast.TokAtom && toks[i+4].Value == "undone" {
+			return true
+		}
 	}
 	return false
 }

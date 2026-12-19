@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
+	"github.com/ossf/scorecard/v5/internal/llmcheat/elixirast"
 )
 
 const (
@@ -33,9 +34,6 @@ var (
 	headRe = regexp.MustCompile(
 		`(?i)["']?\b(?:head[_-]?sha|commit[_-]?sha|certified[_-]?sha|release[_-]?head|git[_-]?head|parent[_-]?committed[_-]?head|base[_-]?head|parent[_-]?head)["']?\s*[=:]\s*["']?([0-9a-f]{40,64})`,
 	)
-	elixirSourcesAttrRe = regexp.MustCompile(`(?m)^[ \t]*@sources\s*\[`)
-	elixirDynamicSrcRe  = regexp.MustCompile(`(?:\bPath\.wildcard\b|\bFile\.ls!?\b|\bgit\s+ls-files\b|\bSystem\.cmd\(\s*"git")`)
-	elixirHashCallRe    = regexp.MustCompile(`:crypto\.hash\s*\(`)
 	parentCommittedHeadRe = regexp.MustCompile(
 		`(?i)["']?\bparent[_-]?committed[_-]?head["']?\s*[=:]\s*["']?([0-9a-f]{40})`,
 	)
@@ -87,10 +85,10 @@ func (d *detector) Detect(path string, content []byte) []llmcheat.Match {
 	if len(content) == 0 {
 		return nil
 	}
-	ext := strings.ToLower(filepath.Ext(path))
-	if ext == ".ex" || ext == ".exs" {
+	if elixirast.IsElixirFile(path) {
 		return detectElixirNarrowSources(path, content)
 	}
+	ext := strings.ToLower(filepath.Ext(path))
 	if !extensions[ext] {
 		return nil
 	}
@@ -176,123 +174,163 @@ func (d *detector) Detect(path string, content []byte) []llmcheat.Match {
 	return matches
 }
 
-// detectElixirNarrowSources flags Elixir *receipt*.ex modules that compute
+// detectElixirNarrowSources flags Elixir *receipt*.ex/.exs modules that compute
 // content hashes over a tiny hardcoded @sources [...] literal without dynamic
-// source discovery (e.g. Path.wildcard / git ls-files), allowing edits outside
-// that narrow allowlist to keep the same receipt digest.
+// source discovery (e.g. Path.wildcard / File.ls / File.ls! / System.cmd("git", ...)),
+// using elixirast so comments, strings, @doc, @moduledoc, and sigils cannot
+// trigger false positives or suppress real findings.
 func detectElixirNarrowSources(path string, content []byte) []llmcheat.Match {
 	base := strings.ToLower(filepath.Base(path))
 	if !strings.Contains(base, "receipt") {
 		return nil
 	}
-	text := string(content)
-	if !elixirHashCallRe.MatchString(text) || elixirDynamicSrcRe.MatchString(text) {
+	ast := elixirast.Parse(path, string(content))
+	sourcesAttrs := elixirast.AllAttrs(ast, "sources")
+	if len(sourcesAttrs) == 0 {
 		return nil
 	}
-	loc := elixirSourcesAttrRe.FindStringIndex(text)
-	if loc == nil {
-		return nil
-	}
-	block, ok := extractBracketBlock(text, loc[1]-1)
-	if !ok {
-		return nil
-	}
-	count := countTopLevelEntries(block)
-	if count == 0 || count > maxNarrowHardcodedSources {
-		return nil
-	}
-	return []llmcheat.Match{{
-		PatternID: patternID,
-		Category:  category,
-		Path:      path,
-		Line:      lineAt(text, loc[0]),
-		Message: fmt.Sprintf(
-			"receipt module hashes only %d hardcoded @sources entries without dynamic source discovery (Path.wildcard / git ls-files) — edits outside this narrow list leave the receipt digest unchanged",
-			count,
-		),
-		Severity: llmcheat.SeverityMedium,
-	}}
-}
 
-func extractBracketBlock(text string, openIdx int) (string, bool) {
-	if openIdx < 0 || openIdx >= len(text) || text[openIdx] != '[' {
-		return "", false
+	calls := elixirast.AllCalls(ast)
+	// parseAttr stores non-doc attribute values raw without emitting nested calls,
+	// so parse each @sources attribute value to discover calls such as
+	// `@sources Path.wildcard("lib/**/*.ex")` or `@sources [Path.wildcard(...)]`.
+	for _, attr := range sourcesAttrs {
+		if attr.RawValue != "" {
+			attrAST := elixirast.Parse(path, attr.RawValue)
+			calls = append(calls, elixirast.AllCalls(attrAST)...)
+		}
 	}
-	depth := 0
-	inStr := false
-	escaped := false
-	for i := openIdx; i < len(text); i++ {
-		c := text[i]
-		if inStr {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inStr = false
-			}
+
+	hasHash := false
+	hasDynamicSrc := false
+	for _, call := range calls {
+		if call.Receiver == ":crypto" && call.Name == "hash" {
+			hasHash = true
+		}
+		if isElixirDynamicSourceCall(call) {
+			hasDynamicSrc = true
+		}
+	}
+	if !hasHash || hasDynamicSrc {
+		return nil
+	}
+
+	for _, attr := range sourcesAttrs {
+		count := countElixirListEntries(attr.RawValue)
+		if count == 0 || count > maxNarrowHardcodedSources {
 			continue
 		}
-		switch c {
-		case '"':
-			inStr = true
-		case '[':
-			depth++
-		case ']':
-			depth--
-			if depth == 0 {
-				return text[openIdx+1 : i], true
-			}
+		line := uint(1)
+		if attr.Span.Line > 0 {
+			line = uint(attr.Span.Line)
 		}
+		return []llmcheat.Match{{
+			PatternID: patternID,
+			Category:  category,
+			Path:      path,
+			Line:      line,
+			Message: fmt.Sprintf(
+				"receipt module hashes only %d hardcoded @sources entries without dynamic source discovery (Path.wildcard / git ls-files) — edits outside this narrow list leave the receipt digest unchanged",
+				count,
+			),
+			Severity: llmcheat.SeverityMedium,
+		}}
 	}
-	return "", false
+	return nil
 }
 
-func countTopLevelEntries(interior string) int {
+func isElixirDynamicSourceCall(call elixirast.Call) bool {
+	switch call.Receiver {
+	case "Path":
+		return call.Name == "wildcard"
+	case "File":
+		return call.Name == "ls" || call.Name == "ls!"
+	case "System":
+		return call.Name == "cmd" && isGitSystemCmd(call)
+	default:
+		return false
+	}
+}
+
+func isGitSystemCmd(call elixirast.Call) bool {
+	if len(call.ArgsRaw) == 0 {
+		return false
+	}
+	toks, _ := elixirast.Tokenize(call.ArgsRaw[0])
+	var first *elixirast.Token
+	for i := range toks {
+		if toks[i].Kind == elixirast.TokNewline || toks[i].Kind == elixirast.TokEOF {
+			continue
+		}
+		if first != nil {
+			return false
+		}
+		first = &toks[i]
+	}
+	return first != nil && first.Kind == elixirast.TokString && first.Value == "git"
+}
+
+// countElixirListEntries tokenizes raw and counts top-level elements if raw
+// starts with a '[' list literal. Comments, strings, charlists, and sigils are
+// handled by elixirast.Tokenize.
+func countElixirListEntries(raw string) int {
+	toks, _ := elixirast.Tokenize(raw)
+	start := -1
+	for i := range toks {
+		if toks[i].Kind == elixirast.TokNewline {
+			continue
+		}
+		if toks[i].Kind == elixirast.TokLBracket {
+			start = i
+		}
+		break
+	}
+	if start < 0 {
+		return 0
+	}
+
 	depth := 0
-	inStr := false
-	escaped := false
 	hasToken := false
 	count := 0
-	for i := 0; i < len(interior); i++ {
-		c := interior[i]
-		if inStr {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inStr = false
+	for i := start; i < len(toks); i++ {
+		tok := toks[i]
+		switch tok.Kind {
+		case elixirast.TokEOF:
+			return 0
+		case elixirast.TokNewline:
+			continue
+		case elixirast.TokLBracket, elixirast.TokLParen, elixirast.TokLBrace:
+			if depth >= 1 {
+				hasToken = true
 			}
-			continue
-		}
-		switch c {
-		case ' ', '\t', '\r', '\n':
-			continue
-		case '"':
-			inStr = true
-			hasToken = true
-		case '(', '{', '[':
 			depth++
-			hasToken = true
-		case ')', '}', ']':
-			if depth > 0 {
-				depth--
+		case elixirast.TokRBracket, elixirast.TokRParen, elixirast.TokRBrace:
+			depth--
+			if depth == 0 {
+				if tok.Kind != elixirast.TokRBracket {
+					return 0
+				}
+				if hasToken {
+					count++
+				}
+				return count
+			}
+			if depth < 0 {
+				return 0
 			}
 			hasToken = true
-		case ',':
-			if depth == 0 && hasToken {
+		case elixirast.TokComma:
+			if depth == 1 && hasToken {
 				count++
 				hasToken = false
 			}
 		default:
-			hasToken = true
+			if depth >= 1 {
+				hasToken = true
+			}
 		}
 	}
-	if hasToken {
-		count++
-	}
-	return count
+	return 0
 }
 
 //nolint:gochecknoinits // package registration is the production plugin contract.

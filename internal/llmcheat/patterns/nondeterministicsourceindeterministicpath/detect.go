@@ -63,9 +63,11 @@ import (
 	"bytes"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
+	"github.com/ossf/scorecard/v5/internal/llmcheat/elixirast"
 )
 
 const (
@@ -159,8 +161,8 @@ func (detector) Category() string { return patternCategory }
 // numbers are 1-based and computed from the actual scanned lines.
 func (detector) Detect(path string, content []byte) []llmcheat.Match {
 	lines := splitLines(content)
-	if isElixirFile(path) {
-		return detectElixir(path, lines)
+	if elixirast.IsElixirFile(path) {
+		return detectElixir(path, content, lines)
 	}
 	n := len(lines)
 
@@ -347,352 +349,30 @@ scanHeader:
 	return n
 }
 
-// ---- Elixir support -----------------------------------------------------
+// ---- Elixir support (AST-backed via internal/llmcheat/elixirast) --------
 
 var (
-	elixirFuncHeaderRe = regexp.MustCompile(`^(\s*)defp?\s+([a-z_][a-zA-Z0-9_?!]*)\s*(?:\(|,|do\b)`)
-	elixirSourceRe     = regexp.MustCompile(
-		`(?:[A-Z][A-Za-z0-9_.]*\.)?Clock\.now\(` +
-			`|DateTime\.utc_now\(` +
-			`|NaiveDateTime\.utc_now\(` +
-			`|System\.(?:system_time|monotonic_time|unique_integer)\(` +
-			`|:os\.system_time\(` +
-			`|:erlang\.(?:system_time|monotonic_time)\(` +
-			`|:rand\.uniform\(` +
-			`|:crypto\.strong_rand_bytes\(`,
-	)
-	elixirDoKeywordRe       = regexp.MustCompile(`\bdo\b`)
-	elixirBlockOpenRe       = regexp.MustCompile(`\b(?:do|fn)\b`)
-	elixirBlockCloseRe      = regexp.MustCompile(`\bend\b`)
-	elixirTermToBinaryRe    = regexp.MustCompile(`:erlang\.term_to_binary\(`)
-	elixirDetOptRe          = regexp.MustCompile(`:deterministic(?:[^A-Za-z0-9_?!]|$)`)
-	elixirMapSetToListRe    = regexp.MustCompile(`MapSet\.to_list\(`)
 	elixirCanonicalFuncRe   = regexp.MustCompile(`(?i:canonical|deterministic|reproducible|hash|digest|export|oracle|pddl|transpil|serializ|encode)`)
 	elixirCanonicalFileRe   = regexp.MustCompile(`(?i:transpiler|oracle|export|canonical|pddl)`)
-	elixirPreSortedRe       = regexp.MustCompile(`(?:Enum\.sort(?:_by)?|strict_sort|length|Enum\.count|MapSet\.new|Enum\.sum|Enum\.min|Enum\.max)\(\s*$`)
-	elixirPostSortedRe      = regexp.MustCompile(`\|>\s*(?:Enum\.sort(?:_by)?|strict_sort|length|Enum\.count|MapSet\.new|Enum\.sum|Enum\.min|Enum\.max|Enum\.any\?|Enum\.all\?)\b`)
-	elixirShiftZoneRe       = regexp.MustCompile(`DateTime\.shift_zone\(`)
-	elixirSilentFallbackRe  = regexp.MustCompile(`(?:\{:error\s*,\s*[^}]*\}|\b_)\s*->\s*(?:\{:ok\s*,\s*([a-z_][a-zA-Z0-9_]*)\s*\}|([a-z_][a-zA-Z0-9_]*))\s*(?:;|\bend\b|$)`)
-	elixirClockAssignRe     = regexp.MustCompile(`^\s*([a-z_][a-zA-Z0-9_]*)\s*=\s*.*(?:(?:[A-Z][A-Za-z0-9_.]*\.)?Clock\.now\(|DateTime\.utc_now\(|NaiveDateTime\.utc_now\(|System\.system_time\()`)
-	elixirHashCallRe        = regexp.MustCompile(`(?::crypto\.hash\(|Digest\.hash\()`)
-	elixirHashTermVarRe     = regexp.MustCompile(`(?::crypto\.hash|Digest\.hash)\([^)]*:erlang\.term_to_binary\(\s*([a-z_][a-zA-Z0-9_]*)`)
-	elixirStripUnwoundAtRe  = regexp.MustCompile(`Map\.(?:delete|drop)\([^)]*:unwound_at\b`)
-	elixirUnwoundAtFieldRe  = regexp.MustCompile(`\bunwound_at:\s*([A-Za-z0-9_.:()]+)`)
 	elixirReceiptFuncNameRe = regexp.MustCompile(`(?i:receipt|digest|hash)`)
+	elixirIdentRe           = regexp.MustCompile(`^[a-z_][a-zA-Z0-9_]*$`)
 )
 
-func isElixirFile(path string) bool {
-	lower := strings.ToLower(path)
-	return strings.HasSuffix(lower, ".ex") || strings.HasSuffix(lower, ".exs")
+type elixirFuncInfo struct {
+	fn  elixirast.FuncDef
+	doc string
 }
 
-// elixirFunc describes one located Elixir def/defp block.
-type elixirFunc struct {
-	name  string
-	doc   string
-	start int // 1-based inclusive
-	end   int // 1-based inclusive
-}
+func detectElixir(path string, content []byte, rawLines []string) []llmcheat.Match {
+	src := string(content)
+	ast := elixirast.Parse(path, src)
+	tokens, _ := elixirast.Tokenize(src)
+	allFuncs := elixirast.AllFuncs(ast)
+	allCalls := elixirast.AllCalls(ast)
+	allClauses := dedupeClauses(elixirast.AllClauses(ast, ""))
+	docSpans := collectElixirDocAttrSpans(ast)
 
-// elixirCodeLines masks out Elixir heredoc lines (""" ... """) and strips
-// inline # comments outside quoted strings, preserving 1:1 line numbering.
-func elixirCodeLines(lines []string) []string {
-	out := make([]string, len(lines))
-	inHeredoc := false
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if inHeredoc {
-			out[i] = ""
-			if strings.HasSuffix(trimmed, `"""`) || trimmed == `"""` {
-				inHeredoc = false
-			}
-			continue
-		}
-		if idx := strings.Index(line, `"""`); idx >= 0 {
-			before := stripElixirComment(line[:idx])
-			out[i] = before
-			rest := line[idx+3:]
-			if !strings.Contains(rest, `"""`) {
-				inHeredoc = true
-			}
-			continue
-		}
-		out[i] = stripElixirComment(line)
-	}
-	return out
-}
-
-// stripElixirComment removes a trailing # comment that is outside single/double
-// quoted string literals.
-func stripElixirComment(line string) string {
-	inDouble := false
-	inSingle := false
-	escaped := false
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if (inDouble || inSingle) && c == '\\' {
-			escaped = true
-			continue
-		}
-		if !inSingle && c == '"' {
-			inDouble = !inDouble
-			continue
-		}
-		if !inDouble && c == '\'' {
-			inSingle = !inSingle
-			continue
-		}
-		if !inDouble && !inSingle && c == '#' {
-			return line[:i]
-		}
-	}
-	return line
-}
-
-// stripElixirStrings replaces contents of quoted strings with empty quotes so
-// keyword counters (do/fn/end) do not react to words inside string literals.
-func stripElixirStrings(line string) string {
-	var b strings.Builder
-	b.Grow(len(line))
-	inDouble := false
-	inSingle := false
-	escaped := false
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if (inDouble || inSingle) && c == '\\' {
-			escaped = true
-			continue
-		}
-		if !inSingle && c == '"' {
-			inDouble = !inDouble
-			b.WriteByte(c)
-			continue
-		}
-		if !inDouble && c == '\'' {
-			inSingle = !inSingle
-			b.WriteByte(c)
-			continue
-		}
-		if inDouble || inSingle {
-			continue
-		}
-		b.WriteByte(c)
-	}
-	return b.String()
-}
-
-// elixirPrecedingDoc collects contiguous #, @spec, @impl, and @doc annotations
-// (including @doc """...""" heredoc blocks) directly preceding lines[headerIdx].
-func elixirPrecedingDoc(lines []string, headerIdx int) string {
-	var parts []string
-	inHeredoc := false
-	for i := headerIdx - 1; i >= 0; i-- {
-		trimmed := strings.TrimSpace(lines[i])
-		if inHeredoc {
-			parts = append([]string{lines[i]}, parts...)
-			if strings.HasPrefix(trimmed, "@doc") || strings.HasPrefix(trimmed, "@moduledoc") || strings.HasPrefix(trimmed, `"""`) {
-				inHeredoc = false
-			}
-			continue
-		}
-		if trimmed == "" {
-			if len(parts) > 0 && strings.HasPrefix(strings.TrimSpace(parts[0]), "@") {
-				// Allow one blank line between @doc and @spec/@impl if already inside attr block.
-				continue
-			}
-			break
-		}
-		if strings.HasSuffix(trimmed, `"""`) && !strings.HasPrefix(trimmed, "@doc") {
-			parts = append([]string{lines[i]}, parts...)
-			if strings.Count(trimmed, `"""`) == 1 {
-				inHeredoc = true
-			}
-			continue
-		}
-		if strings.HasPrefix(trimmed, "#") ||
-			strings.HasPrefix(trimmed, "@doc") ||
-			strings.HasPrefix(trimmed, "@spec") ||
-			strings.HasPrefix(trimmed, "@impl") {
-			parts = append([]string{lines[i]}, parts...)
-			continue
-		}
-		break
-	}
-	return strings.Join(parts, "\n")
-}
-
-func elixirDoBlockEnd(codeLines []string, doLine int) int {
-	n := len(codeLines)
-	depth := 0
-	for i := doLine; i < n; i++ {
-		s := stripElixirStrings(codeLines[i])
-		// Count standalone `do` (not `do:`) and `fn` tokens as openers.
-		for _, loc := range elixirBlockOpenRe.FindAllStringIndex(s, -1) {
-			if s[loc[0]:loc[1]] == "do" && loc[1] < len(s) && s[loc[1]] == ':' {
-				continue
-			}
-			depth++
-		}
-		for range elixirBlockCloseRe.FindAllStringIndex(s, -1) {
-			depth--
-			if depth <= 0 {
-				return i + 1
-			}
-		}
-	}
-	return n
-}
-
-func parseElixirFuncs(rawLines, codeLines []string) []elixirFunc {
-	var funcs []elixirFunc
-	n := len(codeLines)
-	for i := 0; i < n; i++ {
-		m := elixirFuncHeaderRe.FindStringSubmatch(codeLines[i])
-		if m == nil {
-			continue
-		}
-		indent, name := m[1], m[2]
-		doc := elixirPrecedingDoc(rawLines, i)
-
-		// Detect keyword `do:` vs block `do` within a small lookahead window.
-		end := -1
-		for j := i; j < n && j < i+6; j++ {
-			s := stripElixirStrings(codeLines[j])
-			if strings.Contains(s, "do:") {
-				end = indentedBodyEnd(codeLines, i, indent)
-				break
-			}
-			hasDoBlock := false
-			for _, loc := range elixirDoKeywordRe.FindAllStringIndex(s, -1) {
-				if loc[1] < len(s) && s[loc[1]] == ':' {
-					continue
-				}
-				hasDoBlock = true
-				break
-			}
-			if hasDoBlock {
-				end = elixirDoBlockEnd(codeLines, j)
-				break
-			}
-		}
-		if end == -1 {
-			// Guard/header-only clause or single-line expression without body keyword.
-			end = i + 1
-		}
-		funcs = append(funcs, elixirFunc{name: name, doc: doc, start: i + 1, end: end})
-	}
-	return funcs
-}
-
-// extractCallArgs extracts the balanced argument list starting at openIdx
-// (which must point to '(' in lines[lineIdx]), joining up to maxLines
-// continuation lines from codeLines. Returns (args, ok).
-func extractCallArgs(codeLines []string, lineIdx, openIdx int) ([]string, bool) {
-	if lineIdx >= len(codeLines) || openIdx >= len(codeLines[lineIdx]) || codeLines[lineIdx][openIdx] != '(' {
-		return nil, false
-	}
-	const maxLookahead = 10
-	depth := 0
-	var argBuf strings.Builder
-	var args []string
-	inDouble := false
-	inSingle := false
-	escaped := false
-	started := false
-
-	for li := lineIdx; li < len(codeLines) && li < lineIdx+maxLookahead; li++ {
-		line := codeLines[li]
-		start := 0
-		if li == lineIdx {
-			start = openIdx
-		}
-		for ci := start; ci < len(line); ci++ {
-			c := line[ci]
-			if escaped {
-				if started {
-					argBuf.WriteByte(c)
-				}
-				escaped = false
-				continue
-			}
-			if (inDouble || inSingle) && c == '\\' {
-				if started {
-					argBuf.WriteByte(c)
-				}
-				escaped = true
-				continue
-			}
-			if !inSingle && c == '"' {
-				inDouble = !inDouble
-				if started {
-					argBuf.WriteByte(c)
-				}
-				continue
-			}
-			if !inDouble && c == '\'' {
-				inSingle = !inSingle
-				if started {
-					argBuf.WriteByte(c)
-				}
-				continue
-			}
-			if inDouble || inSingle {
-				if started {
-					argBuf.WriteByte(c)
-				}
-				continue
-			}
-
-			switch c {
-			case '(', '[', '{':
-				if !started && c == '(' {
-					started = true
-					depth = 1
-					continue
-				}
-				depth++
-				argBuf.WriteByte(c)
-			case ')', ']', '}':
-				depth--
-				if depth == 0 && c == ')' {
-					last := strings.TrimSpace(argBuf.String())
-					if len(args) > 0 || last != "" {
-						args = append(args, last)
-					}
-					return args, true
-				}
-				argBuf.WriteByte(c)
-			case ',':
-				if depth == 1 {
-					args = append(args, strings.TrimSpace(argBuf.String()))
-					argBuf.Reset()
-				} else {
-					argBuf.WriteByte(c)
-				}
-			default:
-				argBuf.WriteByte(c)
-			}
-		}
-		if started {
-			argBuf.WriteByte(' ')
-		}
-	}
-	return nil, false
-}
-
-func detectElixir(path string, rawLines []string) []llmcheat.Match {
-	codeLines := elixirCodeLines(rawLines)
-	funcs := parseElixirFuncs(rawLines, codeLines)
 	n := len(rawLines)
-
 	var matches []llmcheat.Match
 	seen := make(map[int]bool)
 	emit := func(lineNo int, msg string) {
@@ -710,262 +390,711 @@ func detectElixir(path string, rawLines []string) []llmcheat.Match {
 		})
 	}
 
+	funcInfos := collectElixirFuncInfos(ast, rawLines)
+	funcDocBySpan := make(map[elixirast.Span]string, len(funcInfos))
+	for _, info := range funcInfos {
+		funcDocBySpan[info.fn.Span] = info.doc
+	}
+
+	enclosingFunc := func(sp elixirast.Span) *elixirast.FuncDef {
+		var best *elixirast.FuncDef
+		for i := range allFuncs {
+			fn := &allFuncs[i]
+			if !elixirSpanContains(fn.Span, sp) {
+				continue
+			}
+			if best == nil || (fn.Span.EndByte-fn.Span.StartByte) < (best.Span.EndByte-best.Span.StartByte) {
+				best = fn
+			}
+		}
+		return best
+	}
+
 	// 1. Existing promise-vs-source rule for Elixir def/defp bodies.
-	for _, fn := range funcs {
-		if !keywordRe.MatchString(fn.name) && !keywordRe.MatchString(fn.doc) {
+	for i := range allFuncs {
+		fn := &allFuncs[i]
+		doc := funcDocBySpan[fn.Span]
+		if !keywordRe.MatchString(fn.Name) && !keywordRe.MatchString(doc) {
 			continue
 		}
-		for ln := fn.start; ln <= fn.end && ln <= n; ln++ {
-			if loc := elixirSourceRe.FindString(codeLines[ln-1]); loc != "" {
-				emit(ln, fmt.Sprintf(
-					"nondeterministic source %q found inside Elixir function %q that promises determinism/reproducibility by name or doc comment: %s",
-					loc, fn.name, strings.TrimSpace(rawLines[ln-1]),
-				))
+		for _, call := range fn.Calls {
+			if !isElixirNondeterministicCall(call) {
+				continue
 			}
+			ln := elixirSpanLine(call.Span)
+			emit(ln, fmt.Sprintf(
+				"nondeterministic source %q found inside Elixir function %q that promises determinism/reproducibility by name or doc comment: %s",
+				elixirCallLabel(call), fn.Name, elixirLineText(rawLines, ln),
+			))
 		}
 	}
 
-	// 2. :erlang.term_to_binary(...) without :deterministic option.
-	for i, line := range codeLines {
-		idxs := elixirTermToBinaryRe.FindAllStringIndex(line, -1)
-		for _, idx := range idxs {
-			openIdx := idx[1] - 1
-			args, ok := extractCallArgs(codeLines, i, openIdx)
-			if !ok {
-				continue
-			}
-			before := strings.TrimSpace(line[:idx[0]])
-			piped := strings.HasSuffix(before, "|>")
+	// Index calls by start byte for fast pipe/nesting lookups.
+	callByStart := make(map[int][]elixirast.Call, len(allCalls))
+	for _, c := range allCalls {
+		callByStart[c.Span.StartByte] = append(callByStart[c.Span.StartByte], c)
+	}
 
-			missing := false
-			switch {
-			case len(args) == 0:
+	// 2. :erlang.term_to_binary(...) without :deterministic option.
+	for _, call := range allCalls {
+		if call.Receiver != ":erlang" || call.Name != "term_to_binary" {
+			continue
+		}
+		piped := elixirPrecededByPipe(tokens, call.Span.StartByte)
+		args := call.ArgsRaw
+
+		missing := false
+		switch {
+		case len(args) == 0:
+			missing = true
+		case piped && len(args) == 1:
+			opt := strings.TrimSpace(args[0])
+			if strings.HasPrefix(opt, "[") && !elixirHasDeterministicOpt(opt) {
 				missing = true
-			case piped && len(args) == 1:
-				opt := strings.TrimSpace(args[0])
-				if strings.HasPrefix(opt, "[") && !elixirDetOptRe.MatchString(opt) {
-					missing = true
-				}
-			case !piped && len(args) == 1:
+			}
+		case !piped && len(args) == 1:
+			missing = true
+		case !piped && len(args) >= 2:
+			opt := strings.TrimSpace(args[1])
+			if strings.HasPrefix(opt, "[") && !elixirHasDeterministicOpt(opt) {
 				missing = true
-			case !piped && len(args) >= 2:
-				opt := strings.TrimSpace(args[1])
-				if strings.HasPrefix(opt, "[") && !elixirDetOptRe.MatchString(opt) {
-					missing = true
-				}
 			}
-			if missing {
-				emit(i+1, fmt.Sprintf(
-					":erlang.term_to_binary called without :deterministic option (map key order is non-deterministic in OTP): %s",
-					strings.TrimSpace(rawLines[i]),
-				))
-			}
+		}
+		if missing {
+			ln := elixirSpanLine(call.Span)
+			emit(ln, fmt.Sprintf(
+				":erlang.term_to_binary called without :deterministic option (map key order is non-deterministic in OTP): %s",
+				elixirLineText(rawLines, ln),
+			))
 		}
 	}
 
 	// 3. Unsorted MapSet.to_list() in canonical/digest/export/oracle paths.
 	fileIsCanonical := elixirCanonicalFileRe.MatchString(path)
-	funcAtLine := make([]*elixirFunc, n+1)
-	for fi := range funcs {
-		for ln := funcs[fi].start; ln <= funcs[fi].end && ln <= n; ln++ {
-			funcAtLine[ln] = &funcs[fi]
-		}
-	}
-	for i, line := range codeLines {
-		idx := elixirMapSetToListRe.FindStringIndex(line)
-		if idx == nil {
+	for _, call := range allCalls {
+		if call.Receiver != "MapSet" || call.Name != "to_list" {
 			continue
 		}
-		fn := funcAtLine[i+1]
-		inCanonical := fileIsCanonical || (fn != nil && (elixirCanonicalFuncRe.MatchString(fn.name) || elixirCanonicalFuncRe.MatchString(fn.doc)))
+		fn := enclosingFunc(call.Span)
+		doc := ""
+		if fn != nil {
+			doc = funcDocBySpan[fn.Span]
+		}
+		inCanonical := fileIsCanonical || (fn != nil && (elixirCanonicalFuncRe.MatchString(fn.Name) || elixirCanonicalFuncRe.MatchString(doc)))
 		if !inCanonical {
 			continue
 		}
-		if elixirPreSortedRe.MatchString(line[:idx[0]]) {
+		if elixirCallPreSorted(tokens, call, allCalls) {
 			continue
 		}
-		if elixirPipeChainSorted(codeLines, i, idx[1]) {
+		if elixirCallPipeSorted(tokens, call, callByStart) {
 			continue
 		}
-		emit(i+1, fmt.Sprintf(
+		ln := elixirSpanLine(call.Span)
+		emit(ln, fmt.Sprintf(
 			"unsorted MapSet.to_list() in canonical/digest/export/oracle path (add |> Enum.sort() for deterministic order): %s",
-			strings.TrimSpace(rawLines[i]),
+			elixirLineText(rawLines, ln),
 		))
 	}
 
 	// 4. DateTime.shift_zone(..., "Etc/UTC") with silent error fallback returning original dt.
-	for i, line := range codeLines {
-		if !elixirShiftZoneRe.MatchString(line) {
+	for _, call := range allCalls {
+		if call.Receiver != "DateTime" || call.Name != "shift_zone" {
 			continue
 		}
-		callWindow := joinLinesWindow(codeLines, i, 3)
-		if !strings.Contains(callWindow, `"Etc/UTC"`) {
+		piped := elixirPrecededByPipe(tokens, call.Span.StartByte)
+		tzIdx := 1
+		if piped {
+			tzIdx = 0
+		}
+		if len(call.ArgsRaw) <= tzIdx || !elixirArgIsString(call.ArgsRaw[tzIdx], "Etc/UTC") {
 			continue
 		}
-		// Inspect current line and next 8 lines for `{:error, _} -> dt` or `_ -> dt`.
+		callFn := enclosingFunc(call.Span)
+		callLine := elixirSpanLine(call.Span)
 		foundFallback := false
-		for j := i; j < n && j <= i+8; j++ {
-			fm := elixirSilentFallbackRe.FindStringSubmatch(codeLines[j])
-			if fm != nil {
-				retVar := fm[1]
-				if retVar == "" {
-					retVar = fm[2]
-				}
-				switch retVar {
-				case "nil", "true", "false", "raise", "throw", "exit", "error":
-				default:
-					foundFallback = true
-				}
+		for _, cl := range allClauses {
+			if cl.Kind != "case" && cl.Kind != "else" {
+				continue
 			}
-			if foundFallback {
-				break
+			if cl.Span.StartByte < call.Span.EndByte {
+				continue
 			}
-			if j > i && strings.TrimSpace(codeLines[j]) == "end" {
+			if elixirSpanLine(cl.Span) > callLine+8 {
+				continue
+			}
+			if callFn != nil && !elixirSpanContains(callFn.Span, cl.Span) {
+				continue
+			}
+			if elixirIsSilentShiftZoneFallback(cl) {
+				foundFallback = true
 				break
 			}
 		}
 		if foundFallback {
-			emit(i+1, fmt.Sprintf(
+			emit(callLine, fmt.Sprintf(
 				"DateTime.shift_zone(..., \"Etc/UTC\") silently falls back to the unshifted timestamp on error: %s",
-				strings.TrimSpace(rawLines[i]),
+				elixirLineText(rawLines, callLine),
 			))
 		}
 	}
 
 	// 5. Content-addressed digest incorporating ambient Clock.now() / unwound_at.
 	clockVars := make(map[string]bool)
-	for _, line := range codeLines {
-		if m := elixirClockAssignRe.FindStringSubmatch(line); m != nil {
-			clockVars[m[1]] = true
+	ambientCallsByStart := make(map[int]elixirast.Call)
+	for _, call := range allCalls {
+		if !isElixirAmbientClockCall(call) {
+			continue
+		}
+		ambientCallsByStart[call.Span.StartByte] = call
+		if lhs, ok := elixirAssignLHS(tokens, call.Span.StartByte); ok {
+			clockVars[lhs] = true
 		}
 	}
 
 	hasUnstrippedReceiptHasher := false
-	for _, fn := range funcs {
-		if !elixirReceiptFuncNameRe.MatchString(fn.name) {
+	for i := range allFuncs {
+		fn := &allFuncs[i]
+		if !elixirReceiptFuncNameRe.MatchString(fn.Name) {
 			continue
 		}
-		hasHash := false
-		stripsTarget := false
-		var hashedVars []string
-		for ln := fn.start; ln <= fn.end && ln <= n; ln++ {
-			cl := codeLines[ln-1]
-			if elixirHashCallRe.MatchString(cl) {
-				hasHash = true
-				if hm := elixirHashTermVarRe.FindStringSubmatch(cl); hm != nil {
-					hashedVars = append(hashedVars, hm[1])
-				}
+		var hashCalls []elixirast.Call
+		for _, call := range fn.Calls {
+			if (call.Receiver == ":crypto" || call.Receiver == "Digest") && call.Name == "hash" {
+				hashCalls = append(hashCalls, call)
 			}
 		}
-		if !hasHash {
+		if len(hashCalls) == 0 {
 			continue
 		}
-		if len(hashedVars) == 0 {
-			for ln := fn.start; ln <= fn.end && ln <= n; ln++ {
-				if elixirStripUnwoundAtRe.MatchString(codeLines[ln-1]) {
-					stripsTarget = true
+
+		var hashedVars []string
+		for _, call := range fn.Calls {
+			if call.Receiver != ":erlang" || call.Name != "term_to_binary" {
+				continue
+			}
+			inHash := false
+			for _, hc := range hashCalls {
+				if elixirSpanContains(hc.Span, call.Span) {
+					inHash = true
 					break
 				}
 			}
+			if !inHash || len(call.ArgsRaw) == 0 {
+				continue
+			}
+			arg0 := strings.TrimSpace(call.ArgsRaw[0])
+			if elixirIdentRe.MatchString(arg0) {
+				hashedVars = append(hashedVars, arg0)
+			}
+		}
+
+		var stripCalls []elixirast.Call
+		for _, call := range fn.Calls {
+			if isElixirStripUnwoundAtCall(call) {
+				stripCalls = append(stripCalls, call)
+			}
+		}
+
+		stripsTarget := false
+		if len(hashedVars) == 0 {
+			stripsTarget = len(stripCalls) > 0
 		} else {
 			stripsTarget = true
 			for _, hv := range hashedVars {
-				if !varAssignmentStripsUnwoundAt(codeLines, fn.start, fn.end, hv) {
+				if !elixirVarAssignContainsAnyCall(tokens, fn.Span, hv, stripCalls) {
 					stripsTarget = false
 					break
 				}
 			}
 		}
+
 		if !stripsTarget {
 			hasUnstrippedReceiptHasher = true
-			// Also flag direct unwound_at field inside the hashing function itself.
-			for ln := fn.start; ln <= fn.end && ln <= n; ln++ {
-				if elixirUnwoundAtFieldRe.MatchString(codeLines[ln-1]) {
-					emit(ln, fmt.Sprintf(
-						"content-addressed digest in %q incorporates ambient unwound_at timestamp without stripping :unwound_at before hashing: %s",
-						fn.name, strings.TrimSpace(rawLines[ln-1]),
-					))
+			for ti := range tokens {
+				tok := tokens[ti]
+				if tok.Kind != elixirast.TokKwKey || tok.Value != "unwound_at" {
+					continue
 				}
-			}
-		}
-	}
-
-	if hasUnstrippedReceiptHasher {
-		for i, line := range codeLines {
-			um := elixirUnwoundAtFieldRe.FindStringSubmatch(line)
-			if um == nil {
-				continue
-			}
-			val := um[1]
-			if clockVars[val] || elixirSourceRe.MatchString(line) {
-				emit(i+1, fmt.Sprintf(
-					"ambient clock value %q passed as unwound_at into a digest/receipt builder that does not strip :unwound_at before hashing: %s",
-					val, strings.TrimSpace(rawLines[i]),
+				if !elixirSpanContains(fn.Span, tok.Span) || elixirInAnySpan(docSpans, tok.Span) {
+					continue
+				}
+				ln := elixirSpanLine(tok.Span)
+				emit(ln, fmt.Sprintf(
+					"content-addressed digest in %q incorporates ambient unwound_at timestamp without stripping :unwound_at before hashing: %s",
+					fn.Name, elixirLineText(rawLines, ln),
 				))
 			}
 		}
 	}
 
+	if hasUnstrippedReceiptHasher {
+		for ti := 0; ti < len(tokens); ti++ {
+			tok := tokens[ti]
+			if tok.Kind != elixirast.TokKwKey || tok.Value != "unwound_at" {
+				continue
+			}
+			if elixirInAnySpan(docSpans, tok.Span) {
+				continue
+			}
+			nextIdx := ti + 1
+			if nextIdx >= len(tokens) {
+				continue
+			}
+			next := tokens[nextIdx]
+			if next.Kind == elixirast.TokIdent && clockVars[next.Value] {
+				if isElixirValueEnd(tokens, nextIdx+1) {
+					ln := elixirSpanLine(tok.Span)
+					emit(ln, fmt.Sprintf(
+						"ambient clock value %q passed as unwound_at into a digest/receipt builder that does not strip :unwound_at before hashing: %s",
+						next.Value, elixirLineText(rawLines, ln),
+					))
+					continue
+				}
+			}
+			if ac, ok := ambientCallsByStart[next.Span.StartByte]; ok {
+				ln := elixirSpanLine(tok.Span)
+				emit(ln, fmt.Sprintf(
+					"ambient clock value %q passed as unwound_at into a digest/receipt builder that does not strip :unwound_at before hashing: %s",
+					elixirCallLabel(ac)+"...", elixirLineText(rawLines, ln),
+				))
+			}
+		}
+	}
+
+	sort.SliceStable(matches, func(i, j int) bool {
+		return matches[i].Line < matches[j].Line
+	})
 	return matches
 }
 
-// elixirPipeChainSorted reports whether the pipe chain immediately following
-// a MapSet.to_list( call on codeLines[lineIdx] starting at col includes a
-// sorting or order-independent consumer (within the same line or up to 3
-// subsequent "|>" continuation lines).
-func elixirPipeChainSorted(codeLines []string, lineIdx, col int) bool {
-	if col < len(codeLines[lineIdx]) && elixirPostSortedRe.MatchString(codeLines[lineIdx][col:]) {
+func isElixirNondeterministicCall(c elixirast.Call) bool {
+	if isElixirAmbientClockCall(c) {
 		return true
 	}
-	n := len(codeLines)
-	for j := lineIdx + 1; j < n && j <= lineIdx+3; j++ {
-		trimmed := strings.TrimSpace(codeLines[j])
-		if trimmed == "" {
-			continue
-		}
-		if !strings.HasPrefix(trimmed, "|>") {
-			break
-		}
-		if elixirPostSortedRe.MatchString(trimmed) {
+	switch c.Receiver {
+	case "System":
+		return c.Name == "monotonic_time" || c.Name == "unique_integer"
+	case ":os":
+		return c.Name == "system_time"
+	case ":erlang":
+		return c.Name == "system_time" || c.Name == "monotonic_time"
+	case ":rand":
+		return c.Name == "uniform"
+	case ":crypto":
+		return c.Name == "strong_rand_bytes"
+	default:
+		return false
+	}
+}
+
+func isElixirAmbientClockCall(c elixirast.Call) bool {
+	if (c.Receiver == "Clock" || strings.HasSuffix(c.Receiver, ".Clock")) && c.Name == "now" {
+		return true
+	}
+	switch c.Receiver {
+	case "DateTime", "NaiveDateTime":
+		return c.Name == "utc_now"
+	case "System":
+		return c.Name == "system_time"
+	default:
+		return false
+	}
+}
+
+func isElixirStripUnwoundAtCall(c elixirast.Call) bool {
+	if c.Receiver != "Map" || (c.Name != "delete" && c.Name != "drop") {
+		return false
+	}
+	for _, arg := range c.ArgsRaw {
+		if elixirHasAtom(arg, "unwound_at") {
 			return true
 		}
 	}
 	return false
 }
 
-func joinLinesWindow(lines []string, startIdx, maxLines int) string {
-	end := startIdx + maxLines
-	if end > len(lines) {
-		end = len(lines)
+func isElixirOrderIndependentCall(c elixirast.Call, includeBoolPreds bool) bool {
+	switch c.Receiver {
+	case "Enum":
+		switch c.Name {
+		case "sort", "sort_by", "count", "sum", "min", "max":
+			return true
+		case "any?", "all?":
+			return includeBoolPreds
+		}
+	case "MapSet":
+		return c.Name == "new"
+	case "":
+		return c.Name == "strict_sort" || c.Name == "length"
 	}
-	return strings.Join(lines[startIdx:end], " ")
+	return false
 }
 
-// varAssignmentStripsUnwoundAt checks whether the assignment block for varName
-// inside [startLine, endLine] (1-based) contains Map.delete/Map.drop removing
-// :unwound_at.
-func varAssignmentStripsUnwoundAt(codeLines []string, startLine, endLine int, varName string) bool {
-	assignRe := regexp.MustCompile(`^\s*` + regexp.QuoteMeta(varName) + `\s*=\s*`)
-	n := len(codeLines)
-	if endLine > n {
-		endLine = n
+func elixirCallLabel(c elixirast.Call) string {
+	if c.Receiver != "" {
+		return c.Receiver + "." + c.Name + "("
 	}
-	for ln := startLine; ln <= endLine; ln++ {
-		if !assignRe.MatchString(codeLines[ln-1]) {
+	return c.Name + "("
+}
+
+func elixirSpanLine(sp elixirast.Span) int {
+	if sp.Line > 0 {
+		return sp.Line
+	}
+	return 1
+}
+
+func elixirLineText(rawLines []string, lineNo int) string {
+	if lineNo < 1 || lineNo > len(rawLines) {
+		return ""
+	}
+	return strings.TrimSpace(rawLines[lineNo-1])
+}
+
+func elixirSpanContains(outer, inner elixirast.Span) bool {
+	if outer.EndByte > outer.StartByte && inner.EndByte >= inner.StartByte {
+		return inner.StartByte >= outer.StartByte && inner.EndByte <= outer.EndByte
+	}
+	return false
+}
+
+func elixirInAnySpan(spans []elixirast.Span, target elixirast.Span) bool {
+	for _, sp := range spans {
+		if elixirSpanContains(sp, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func dedupeClauses(clauses []elixirast.Clause) []elixirast.Clause {
+	seen := make(map[elixirast.Span]bool, len(clauses))
+	out := make([]elixirast.Clause, 0, len(clauses))
+	for _, cl := range clauses {
+		if seen[cl.Span] {
 			continue
 		}
-		// Inspect the assignment line and up to 12 lines inside a map literal.
-		for j := ln; j <= endLine && j <= ln+12; j++ {
-			cl := codeLines[j-1]
-			if elixirStripUnwoundAtRe.MatchString(cl) {
-				return true
+		seen[cl.Span] = true
+		out = append(out, cl)
+	}
+	return out
+}
+
+func collectElixirDocAttrSpans(ast *elixirast.AST) []elixirast.Span {
+	var spans []elixirast.Span
+	add := func(attrs []elixirast.Attr) {
+		for _, a := range attrs {
+			switch a.Name {
+			case "doc", "moduledoc", "typedoc", "shortdoc":
+				spans = append(spans, a.Span)
 			}
-			if j > ln && strings.TrimSpace(cl) == "}" {
+		}
+	}
+	add(ast.Attrs)
+	for _, mod := range elixirast.AllModules(ast) {
+		add(mod.Attrs)
+	}
+	return spans
+}
+
+func collectElixirFuncInfos(ast *elixirast.AST, rawLines []string) []elixirFuncInfo {
+	var out []elixirFuncInfo
+	collectScope := func(funcs []elixirast.FuncDef, attrs []elixirast.Attr) {
+		for i, fn := range funcs {
+			prevEnd := 0
+			if i > 0 {
+				prevEnd = funcs[i-1].Span.EndByte
+			}
+			var docParts []string
+			for _, a := range attrs {
+				if a.Name != "doc" {
+					continue
+				}
+				if a.Span.StartByte >= prevEnd && a.Span.EndByte <= fn.Span.StartByte {
+					docParts = append(docParts, a.RawValue)
+				}
+			}
+			if comment := elixirPrecedingLineComments(rawLines, elixirSpanLine(fn.Span)-1); comment != "" {
+				docParts = append(docParts, comment)
+			}
+			out = append(out, elixirFuncInfo{
+				fn:  fn,
+				doc: strings.Join(docParts, "\n"),
+			})
+		}
+	}
+	collectScope(ast.TopLevelFuncs, ast.Attrs)
+	for _, mod := range elixirast.AllModules(ast) {
+		collectScope(mod.Funcs, mod.Attrs)
+	}
+	return out
+}
+
+// elixirPrecedingLineComments collects contiguous # comments (skipping @spec/@impl
+// lines between comment lines and def) immediately above rawLines[headerIdx].
+func elixirPrecedingLineComments(rawLines []string, headerIdx int) string {
+	var parts []string
+	for i := headerIdx - 1; i >= 0 && i < len(rawLines); i-- {
+		trimmed := strings.TrimSpace(rawLines[i])
+		if strings.HasPrefix(trimmed, "#") {
+			parts = append([]string{rawLines[i]}, parts...)
+			continue
+		}
+		if strings.HasPrefix(trimmed, "@spec") || strings.HasPrefix(trimmed, "@impl") {
+			continue
+		}
+		break
+	}
+	return strings.Join(parts, "\n")
+}
+
+func elixirHasDeterministicOpt(opt string) bool {
+	return elixirHasAtom(opt, "deterministic")
+}
+
+func elixirHasAtom(expr, atomName string) bool {
+	toks, _ := elixirast.Tokenize(expr)
+	for _, tok := range toks {
+		if tok.Kind == elixirast.TokAtom && tok.Value == atomName {
+			return true
+		}
+	}
+	return false
+}
+
+func elixirArgIsString(arg, want string) bool {
+	toks, _ := elixirast.Tokenize(arg)
+	var nonNL []elixirast.Token
+	for _, tok := range toks {
+		if tok.Kind == elixirast.TokEOF || tok.Kind == elixirast.TokNewline {
+			continue
+		}
+		nonNL = append(nonNL, tok)
+	}
+	return len(nonNL) == 1 && nonNL[0].Kind == elixirast.TokString && nonNL[0].Value == want
+}
+
+func elixirTokenIndexAtOrAfter(tokens []elixirast.Token, byteOffset int) int {
+	return sort.Search(len(tokens), func(i int) bool {
+		return tokens[i].Span.StartByte >= byteOffset
+	})
+}
+
+func elixirPrecededByPipe(tokens []elixirast.Token, startByte int) bool {
+	idx := elixirTokenIndexAtOrAfter(tokens, startByte) - 1
+	for idx >= 0 && tokens[idx].Kind == elixirast.TokNewline {
+		idx--
+	}
+	return idx >= 0 && tokens[idx].Kind == elixirast.TokOp && tokens[idx].Value == "|>"
+}
+
+func elixirCallPreSorted(tokens []elixirast.Token, target elixirast.Call, allCalls []elixirast.Call) bool {
+	idx := elixirTokenIndexAtOrAfter(tokens, target.Span.StartByte) - 1
+	for idx >= 0 && tokens[idx].Kind == elixirast.TokNewline {
+		idx--
+	}
+	if idx < 0 || tokens[idx].Kind != elixirast.TokLParen {
+		return false
+	}
+	parenStart := tokens[idx].Span.StartByte
+	for _, w := range allCalls {
+		if !isElixirOrderIndependentCall(w, false) {
+			continue
+		}
+		if w.Span.StartByte >= parenStart || w.Span.EndByte < target.Span.EndByte {
+			continue
+		}
+		// Advance past w's dotted receiver/name tokens to verify tokens[idx] is w's own '('.
+		wi := elixirTokenIndexAtOrAfter(tokens, w.Span.StartByte)
+		for wi < len(tokens) {
+			tk := tokens[wi].Kind
+			if tk == elixirast.TokAlias || tk == elixirast.TokAtom || tk == elixirast.TokIdent ||
+				tk == elixirast.TokKeyword || tk == elixirast.TokNewline ||
+				(tk == elixirast.TokOp && tokens[wi].Value == ".") {
+				wi++
+				continue
+			}
+			break
+		}
+		if wi == idx {
+			return true
+		}
+	}
+	return false
+}
+
+func elixirCallPipeSorted(tokens []elixirast.Token, target elixirast.Call, callByStart map[int][]elixirast.Call) bool {
+	curEnd := target.Span.EndByte
+	for stage := 0; stage < 3; stage++ {
+		idx := elixirTokenIndexAtOrAfter(tokens, curEnd)
+		for idx < len(tokens) && tokens[idx].Kind == elixirast.TokNewline {
+			idx++
+		}
+		if idx >= len(tokens) || tokens[idx].Kind != elixirast.TokOp || tokens[idx].Value != "|>" {
+			return false
+		}
+		idx++
+		for idx < len(tokens) && tokens[idx].Kind == elixirast.TokNewline {
+			idx++
+		}
+		if idx >= len(tokens) {
+			return false
+		}
+		nextCalls := callByStart[tokens[idx].Span.StartByte]
+		if len(nextCalls) == 0 {
+			return false
+		}
+		// Prefer the longest matching call starting at this token (e.g. Enum.sort).
+		next := nextCalls[0]
+		for _, c := range nextCalls[1:] {
+			if c.Span.EndByte > next.Span.EndByte {
+				next = c
+			}
+		}
+		if isElixirOrderIndependentCall(next, true) {
+			return true
+		}
+		curEnd = next.Span.EndByte
+	}
+	return false
+}
+
+func elixirIsSilentShiftZoneFallback(cl elixirast.Clause) bool {
+	patToks, _ := elixirast.Tokenize(cl.Pattern)
+	pat := stripTokenNoise(patToks)
+	isErrPat := len(pat) == 1 && pat[0].Kind == elixirast.TokIdent && pat[0].Value == "_"
+	if !isErrPat && len(pat) >= 4 &&
+		pat[0].Kind == elixirast.TokLBrace &&
+		pat[1].Kind == elixirast.TokAtom && pat[1].Value == "error" &&
+		pat[2].Kind == elixirast.TokComma &&
+		pat[len(pat)-1].Kind == elixirast.TokRBrace {
+		isErrPat = true
+	}
+	if !isErrPat {
+		return false
+	}
+
+	bodyToks, _ := elixirast.Tokenize(cl.BodyText)
+	body := stripTokenNoise(bodyToks)
+	var retIdent string
+	switch {
+	case len(body) == 1 && body[0].Kind == elixirast.TokIdent:
+		retIdent = body[0].Value
+	case len(body) == 5 &&
+		body[0].Kind == elixirast.TokLBrace &&
+		body[1].Kind == elixirast.TokAtom && body[1].Value == "ok" &&
+		body[2].Kind == elixirast.TokComma &&
+		body[3].Kind == elixirast.TokIdent &&
+		body[4].Kind == elixirast.TokRBrace:
+		retIdent = body[3].Value
+	default:
+		return false
+	}
+	switch retIdent {
+	case "nil", "true", "false", "raise", "throw", "exit", "error":
+		return false
+	default:
+		return true
+	}
+}
+
+func stripTokenNoise(toks []elixirast.Token) []elixirast.Token {
+	out := make([]elixirast.Token, 0, len(toks))
+	for _, tok := range toks {
+		if tok.Kind == elixirast.TokEOF || tok.Kind == elixirast.TokNewline {
+			continue
+		}
+		out = append(out, tok)
+	}
+	return out
+}
+
+func elixirAssignLHS(tokens []elixirast.Token, callStartByte int) (string, bool) {
+	idx := elixirTokenIndexAtOrAfter(tokens, callStartByte)
+	// Walk backward within the current statement to find a top-level '='.
+	for i := idx - 1; i >= 0; i-- {
+		tok := tokens[i]
+		if tok.Kind == elixirast.TokNewline || tok.Kind == elixirast.TokSemi {
+			break
+		}
+		if tok.Kind == elixirast.TokOp && tok.Value == "=" {
+			if i-1 >= 0 && tokens[i-1].Kind == elixirast.TokIdent {
+				return tokens[i-1].Value, true
+			}
+			return "", false
+		}
+	}
+	return "", false
+}
+
+func elixirVarAssignContainsAnyCall(tokens []elixirast.Token, fnSpan elixirast.Span, varName string, calls []elixirast.Call) bool {
+	if len(calls) == 0 {
+		return false
+	}
+	startIdx := elixirTokenIndexAtOrAfter(tokens, fnSpan.StartByte)
+	for i := startIdx; i < len(tokens) && tokens[i].Span.StartByte < fnSpan.EndByte; i++ {
+		tok := tokens[i]
+		if tok.Kind != elixirast.TokIdent || tok.Value != varName {
+			continue
+		}
+		if i+1 >= len(tokens) || tokens[i+1].Kind != elixirast.TokOp || tokens[i+1].Value != "=" {
+			continue
+		}
+		if i > 0 {
+			prev := tokens[i-1]
+			isStmtStart := prev.Kind == elixirast.TokNewline || prev.Kind == elixirast.TokSemi ||
+				(prev.Kind == elixirast.TokKeyword && prev.Value == "do") ||
+				(prev.Kind == elixirast.TokOp && prev.Value == "->")
+			if !isStmtStart {
+				continue
+			}
+		}
+		// Walk RHS tokens until statement end at delimiter depth 0.
+		rhsStart := tokens[i+1].Span.EndByte
+		rhsEnd := rhsStart
+		depth := 0
+		for j := i + 2; j < len(tokens) && tokens[j].Span.StartByte < fnSpan.EndByte; j++ {
+			t := tokens[j]
+			if t.Kind == elixirast.TokEOF {
 				break
+			}
+			if depth == 0 {
+				if t.Kind == elixirast.TokNewline || t.Kind == elixirast.TokSemi ||
+					(t.Kind == elixirast.TokKeyword && t.Value == "end") {
+					break
+				}
+			}
+			switch t.Kind {
+			case elixirast.TokLParen, elixirast.TokLBracket, elixirast.TokLBrace:
+				depth++
+			case elixirast.TokRParen, elixirast.TokRBracket, elixirast.TokRBrace:
+				if depth > 0 {
+					depth--
+				}
+			}
+			rhsEnd = t.Span.EndByte
+		}
+		for _, c := range calls {
+			if c.Span.StartByte >= rhsStart && c.Span.EndByte <= rhsEnd {
+				return true
 			}
 		}
 	}
 	return false
+}
+
+func isElixirValueEnd(tokens []elixirast.Token, idx int) bool {
+	if idx >= len(tokens) {
+		return true
+	}
+	switch tokens[idx].Kind {
+	case elixirast.TokEOF, elixirast.TokNewline, elixirast.TokSemi, elixirast.TokComma,
+		elixirast.TokRBrace, elixirast.TokRBracket, elixirast.TokRParen:
+		return true
+	default:
+		return false
+	}
 }
 
 func init() {

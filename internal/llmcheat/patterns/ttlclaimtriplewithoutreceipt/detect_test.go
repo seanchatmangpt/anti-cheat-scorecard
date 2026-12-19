@@ -274,6 +274,235 @@ end
 	}
 }
 
+func TestDetect_ElixirAST_DecoysVsRealMutants(t *testing.T) {
+	tests := []struct {
+		name         string
+		path         string
+		src          string
+		wantCount    int
+		wantLine     uint
+		wantSeverity llmcheat.Severity
+	}{
+		// --- Decoys (must produce 0 matches) ---
+		{
+			name: "decoy_comment_only",
+			path: "lib/chain.ex",
+			src: `defmodule Chain do
+  # entry(p.hash, "o:" <> eid, @outcome, "ALIVE", subject, task, false, p.hash)
+  # make(p.hash, "o:" <> eid, :outcome, "VERIFIED", subject)
+  def ok(pair_standing, p, eid, subject, task) do
+    entry(p.hash, "o:" <> eid, @outcome, pair_standing, subject, task, false, p.hash)
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "decoy_moduledoc_and_doc_heredocs",
+			path: "lib/chain.ex",
+			src: `defmodule Chain do
+  @moduledoc """
+  Never write:
+      entry(p.hash, "o:" <> eid, @outcome, "ALIVE", subject, task, false, p.hash)
+  """
+
+  @doc """
+  Example anti-pattern to avoid:
+      make(p.hash, "o:" <> eid, "outcome", "COMPLETE", subject)
+  """
+  def record(p, eid, observed, subject, task) do
+    entry(p.hash, "o:" <> eid, @outcome, observed, subject, task, false, p.hash)
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "decoy_string_literal",
+			path: "lib/chain.ex",
+			src: `defmodule Chain do
+  def hint do
+    ~s(hint)
+    "entry(p.hash, \"o:\" <> eid, @outcome, \"ALIVE\", subject, task, false, p.hash)"
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "decoy_sigils",
+			path: "lib/chain.ex",
+			src: `defmodule Chain do
+  def examples do
+    a = ~s(entry(p.hash, "o:" <> eid, @outcome, "ALIVE", subject, task, false, p.hash))
+    b = ~S"""
+    make(p.hash, "o:" <> eid, :outcome, "VERIFIED", subject)
+    """
+    c = ~r/entry\([^)]*@outcome,\s*"DONE"/
+    {a, b, c}
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "decoy_sigil_and_interpolated_args",
+			path: "lib/chain.ex",
+			src: `defmodule Chain do
+  def record(p, eid, standing, subject, task) do
+    entry(p.hash, "o:" <> eid, @outcome, "#{standing}", subject, task, false, p.hash)
+    make(p.hash, "o:" <> eid, :outcome, ~s(ALIVE), subject)
+    entry(p.hash, "o:" <> eid, "outcome", "ALIVE" <> suffix(), subject)
+    entry(p.hash, "o:" <> eid, @outcome, "PENDING", subject)
+    entry(p.hash, "o:" <> eid, @pending, "ALIVE", subject)
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "decoy_exs_comment_and_doc",
+			path: "scripts/verify.exs",
+			src: `# entry(p.hash, "o:" <> eid, @outcome, "ALIVE", subject, task, false, p.hash)
+msg = ~s(make(p.hash, "o:" <> eid, :outcome, "COMPLETE", subject))
+IO.puts(msg)
+`,
+			wantCount: 0,
+		},
+		// --- Real mutants (must fire with exact line & severity) ---
+		{
+			name: "mutant_make_atom_outcome_verified",
+			path: "lib/chain.ex",
+			src: `defmodule Chain do
+  @doc """
+  Safe doc mention: entry(p.hash, "o:" <> eid, @outcome, "ALIVE", subject)
+  """
+  def emit(p, eid, subject) do
+    make(p.hash, "o:" <> eid, :outcome, "VERIFIED", subject)
+  end
+end
+`,
+			wantCount:    1,
+			wantLine:     6,
+			wantSeverity: llmcheat.SeverityMedium,
+		},
+		{
+			name: "mutant_remote_call_string_outcome_done",
+			path: "lib/chain.ex",
+			src: `defmodule Runner do
+  def run(p, eid, subject) do
+    Standing.Chain.entry(p.hash, "o:" <> eid, "outcome", "DONE", subject)
+  end
+end
+`,
+			wantCount:    1,
+			wantLine:     3,
+			wantSeverity: llmcheat.SeverityMedium,
+		},
+		{
+			name: "mutant_complete_lowercase_alive",
+			path: "lib/chain.ex",
+			src: `defmodule Chain do
+  def emit(p, eid, subject) do
+    entry(p.hash, "o:" <> eid, @outcome, "alive", subject)
+  end
+end
+`,
+			wantCount:    1,
+			wantLine:     3,
+			wantSeverity: llmcheat.SeverityHigh,
+		},
+		{
+			name: "mutant_multiline_with_inline_comment",
+			path: "lib/chain.ex",
+			src: `defmodule Chain do
+  def emit(p, eid, subject, task) do
+    entry(
+      p.hash,
+      "o:" <> eid,
+      @outcome, # hardcoded outcome follows
+      "COMPLETE",
+      subject,
+      task
+    )
+  end
+end
+`,
+			wantCount:    1,
+			wantLine:     3,
+			wantSeverity: llmcheat.SeverityMedium,
+		},
+		{
+			name: "mutant_hash_inside_string_before_outcome",
+			path: "lib/chain.ex",
+			src: `defmodule Chain do
+  def emit(p, eid, subject, task) do
+    entry(p.hash, "o#" <> eid, @outcome, "ALIVE", subject, task, false, p.hash)
+  end
+end
+`,
+			wantCount:    1,
+			wantLine:     3,
+			wantSeverity: llmcheat.SeverityHigh,
+		},
+		{
+			name: "mutant_inline_def_do",
+			path: "lib/chain.ex",
+			src: `defmodule Chain do
+  def emit(p, eid, subject, task), do: entry(p.hash, "o:" <> eid, @outcome, "ALIVE", subject, task, false, p.hash)
+end
+`,
+			wantCount:    1,
+			wantLine:     2,
+			wantSeverity: llmcheat.SeverityHigh,
+		},
+		{
+			name: "mutant_nested_in_case_branch",
+			path: "lib/chain.ex",
+			src: `defmodule Chain do
+  def emit(p, eid, status, subject, task) do
+    case status do
+      :ok ->
+        entry(p.hash, "o:" <> eid, @outcome, "ALIVE", subject, task, false, p.hash)
+      :err ->
+        {:error, :failed}
+    end
+  end
+end
+`,
+			wantCount:    1,
+			wantLine:     5,
+			wantSeverity: llmcheat.SeverityHigh,
+		},
+		{
+			name: "mutant_exs_top_level_call",
+			path: "scripts/seed.exs",
+			src: `# Real hardcoded standing generator in an .exs script
+entry(parent, "o:1", @outcome, "ALIVE", subject, task, false, parent)
+`,
+			wantCount:    1,
+			wantLine:     2,
+			wantSeverity: llmcheat.SeverityHigh,
+		},
+	}
+
+	d := detector{}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			matches := d.Detect(tc.path, []byte(tc.src))
+			if len(matches) != tc.wantCount {
+				t.Fatalf("Detect(%s) returned %d matches, want %d; got=%+v", tc.path, len(matches), tc.wantCount, matches)
+			}
+			if tc.wantCount > 0 {
+				assertMatch(t, matches[0], tc.wantLine)
+				if matches[0].Severity != tc.wantSeverity {
+					t.Errorf("Severity = %q, want %q", matches[0].Severity, tc.wantSeverity)
+				}
+			}
+		})
+	}
+}
+
 func TestID_And_Category(t *testing.T) {
 	d := detector{}
 	if got := d.ID(); got != "ttl-claim-triple-without-receipt" {

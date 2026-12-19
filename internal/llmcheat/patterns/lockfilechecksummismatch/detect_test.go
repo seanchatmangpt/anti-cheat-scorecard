@@ -150,6 +150,97 @@ func TestDetect(t *testing.T) {
 ]`),
 			want: 0,
 		},
+		// Paired clean vs mutant Elixir mix.lock map literal tests.
+		{
+			name:    "clean: mix.lock commented-out duplicate entry ignored",
+			path:    "mix.lock",
+			content: []byte("%{\n  # \"ash\": {:hex, :ash, \"3.39.1\", \"" + sha256A + "\", [:mix], [], \"hexpm\", \"" + sha256A + "\"},\n  \"ash\": {:hex, :ash, \"3.39.1\", \"" + sha256B + "\", [:mix], [], \"hexpm\", \"" + sha256B + "\"},\n}\n"),
+			want:    0,
+		},
+		{
+			name:    "clean: mix.lock duplicate-looking entry inside heredoc string ignored",
+			path:    "mix.lock",
+			content: []byte("%{\n  \"note\": \"\"\"\n  \"ash\": {:hex, :ash, \"3.39.1\", \"" + sha256A + "\", [:mix], [], \"hexpm\", \"" + sha256A + "\"},\n  \"\"\",\n  \"ash\": {:hex, :ash, \"3.39.1\", \"" + sha256B + "\", [:mix], [], \"hexpm\", \"" + sha256B + "\"},\n}\n"),
+			want:    0,
+		},
+		{
+			name:    "clean: mix.lock commented checksum assignments do not fall through",
+			path:    "mix.lock",
+			content: []byte("%{\n  # checksum = \"" + sha256A + "\"\n  # checksum = \"" + sha256B + "\"\n  \"ash\": {:hex, :ash, \"3.39.1\", \"" + sha256A + "\", [:mix], [], \"hexpm\", \"" + sha256B + "\"},\n}\n"),
+			want:    0,
+		},
+		{
+			name:     "dirty: mix.lock nested deps tuple outer checksum mismatch",
+			path:     "mix.lock",
+			content:  []byte("%{\n  \"ash\": {:hex, :ash, \"3.39.1\", \"" + sha256A + "\", [:mix], [{:crux, \"~> 0.1\", [hex: :crux, repo: \"hexpm\", optional: true]}], \"hexpm\", \"" + sha256A + "\"},\n  \"ash\": {:hex, :ash, \"3.39.1\", \"" + sha256A + "\", [:mix], [{:crux, \"~> 0.1\", [hex: :crux, repo: \"hexpm\", optional: true]}], \"hexpm\", \"" + sha256B + "\"},\n}\n"),
+			want:     1,
+			wantLine: 3,
+			wantMsg:  "mix.lock:outer_checksum",
+		},
+		{
+			name:    "clean: mix.lock nested deps tuple consistent duplicate",
+			path:    "mix.lock",
+			content: []byte("%{\n  \"ash\": {:hex, :ash, \"3.39.1\", \"" + sha256A + "\", [:mix], [{:crux, \"~> 0.1\", [hex: :crux, repo: \"hexpm\", optional: true]}], \"hexpm\", \"" + sha256B + "\"},\n  \"ash\": {:hex, :ash, \"3.39.1\", \"" + sha256A + "\", [:mix], [{:crux, \"~> 0.1\", [hex: :crux, repo: \"hexpm\", optional: true]}], \"hexpm\", \"" + sha256B + "\"},\n}\n"),
+			want:    0,
+		},
+		{
+			name: "dirty: mix.lock multi-line entry inner checksum mismatch",
+			path: "mix.lock",
+			content: []byte(`%{
+  "ash": {
+    :hex,
+    :ash,
+    "3.39.1",
+    "` + sha256A + `",
+    [:mix],
+    [],
+    "hexpm",
+    "` + sha256A + `"
+  },
+  "ash": {
+    :hex,
+    :ash,
+    "3.39.1",
+    "` + sha256B + `",
+    [:mix],
+    [],
+    "hexpm",
+    "` + sha256A + `"
+  }
+}
+`),
+			want:     1,
+			wantLine: 16,
+			wantMsg:  "mix.lock:checksum",
+		},
+		{
+			name:     "dirty: mix.lock hash-rocket syntax duplicate inner checksum mismatch",
+			path:     "mix.lock",
+			content:  []byte("%{\n  \"ash\" => {:hex, :ash, \"3.39.1\", \"" + sha256A + "\", [:mix], [], \"hexpm\", \"" + sha256A + "\"},\n  \"ash\" => {:hex, :ash, \"3.39.1\", \"" + sha256B + "\", [:mix], [], \"hexpm\", \"" + sha256A + "\"},\n}\n"),
+			want:     1,
+			wantLine: 3,
+			wantMsg:  "mix.lock:checksum",
+		},
+		{
+			name:    "clean: mix.lock atom key distinct from string key",
+			path:    "mix.lock",
+			content: []byte("%{\n  ash: {:hex, :ash, \"3.39.1\", \"" + sha256A + "\", [:mix], [], \"hexpm\", \"" + sha256A + "\"},\n  \"ash\": {:hex, :ash, \"3.39.1\", \"" + sha256B + "\", [:mix], [], \"hexpm\", \"" + sha256B + "\"},\n}\n"),
+			want:    0,
+		},
+		{
+			name:     "dirty: mix.lock 7-tuple duplicate inner checksum mismatch",
+			path:     "mix.lock",
+			content:  []byte("%{\n  \"ash\": {:hex, :ash, \"3.39.1\", \"" + sha256A + "\", [:mix], [], \"hexpm\"},\n  \"ash\": {:hex, :ash, \"3.39.1\", \"" + sha256B + "\", [:mix], [], \"hexpm\"},\n}\n"),
+			want:     1,
+			wantLine: 3,
+			wantMsg:  "mix.lock:checksum",
+		},
+		{
+			name:    "clean: mix.lock empty map literal",
+			path:    "mix.lock",
+			content: []byte("%{}\n"),
+			want:    0,
+		},
 	}
 
 	for _, tc := range tests {

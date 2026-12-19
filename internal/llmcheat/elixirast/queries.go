@@ -83,33 +83,40 @@ func AllCalls(a *AST) []Call {
 	return out
 }
 
-// AllClauses returns clauses at top level, in all modules, and in all funcs.
+// AllClauses returns clauses at top level, in all modules, and in all funcs,
+// deduplicated by Span (since rescue/catch/else clauses are attached to both
+// their enclosing FuncDef and ModuleDef).
 // If kind is empty, all clauses are returned.
 func AllClauses(a *AST, kind string) []Clause {
 	if a == nil {
 		return nil
 	}
 	var out []Clause
-	appendMatchingClauses(&out, a.TopLevelClauses, kind)
+	seen := make(map[Span]bool)
+	appendDedup := func(clauses []Clause) {
+		for i := range clauses {
+			if kind != "" && clauses[i].Kind != kind {
+				continue
+			}
+			if seen[clauses[i].Span] {
+				continue
+			}
+			seen[clauses[i].Span] = true
+			out = append(out, clauses[i])
+		}
+	}
+	appendDedup(a.TopLevelClauses)
 	mods := AllModules(a)
 	for i := range mods {
-		appendMatchingClauses(&out, mods[i].Clauses, kind)
+		appendDedup(mods[i].Clauses)
 	}
 	funcs := AllFuncs(a)
 	for i := range funcs {
-		appendMatchingClauses(&out, funcs[i].Rescues, kind)
-		appendMatchingClauses(&out, funcs[i].Catches, kind)
-		appendMatchingClauses(&out, funcs[i].ElseClauses, kind)
+		appendDedup(funcs[i].Rescues)
+		appendDedup(funcs[i].Catches)
+		appendDedup(funcs[i].ElseClauses)
 	}
 	return out
-}
-
-func appendMatchingClauses(out *[]Clause, clauses []Clause, kind string) {
-	for i := range clauses {
-		if kind == "" || clauses[i].Kind == kind {
-			*out = append(*out, clauses[i])
-		}
-	}
 }
 
 // AllRescues returns all rescue clauses in a, deduplicated by Span.

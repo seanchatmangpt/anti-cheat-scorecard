@@ -615,6 +615,226 @@ end
 	}
 }
 
+func TestDetect_ElixirASTDecoysVsRealMutants(t *testing.T) {
+	d := detector{}
+
+	t.Run("clock_and_random_decoy_in_comments_strings_docs_sigils", func(t *testing.T) {
+		const src = `defmodule Decoys do
+  @moduledoc """
+  Deterministic hashing helpers.
+  Do not call Clock.now(), DateTime.utc_now(), :rand.uniform(), or :crypto.strong_rand_bytes(16).
+  Also avoid :erlang.term_to_binary(term), MapSet.to_list(s), and DateTime.shift_zone(dt, "Etc/UTC").
+  """
+
+  @doc """
+  Computes a deterministic digest.
+  Example: Clock.now() / DateTime.utc_now() / System.system_time(:millisecond)
+  :rand.uniform() / :crypto.strong_rand_bytes(16)
+  """
+  def deterministic_digest(x) do
+    # Clock.now()
+    # DateTime.utc_now()
+    # :rand.uniform()
+    # :crypto.strong_rand_bytes(16)
+    s1 = "Clock.now() DateTime.utc_now() NaiveDateTime.utc_now()"
+    s2 = ~s[System.system_time() :os.system_time() :erlang.system_time() :rand.uniform()]
+    s3 = ~r/DateTime\.utc_now\(\)|:crypto\.strong_rand_bytes\(/
+    s4 = ~S[:erlang.term_to_binary(x) MapSet.to_list(x)]
+    {x, s1, s2, s3, s4}
+  end
+
+  def plain_clock_helper do
+    # @moduledoc mentioning deterministic must not taint unrelated functions.
+    Clock.now()
+  end
+end
+`
+		if matches := d.Detect("lib/decoys.ex", []byte(src)); len(matches) != 0 {
+			t.Fatalf("Detect() on Elixir decoy fixture = %d matches, want 0; matches=%+v", len(matches), matches)
+		}
+		if matches := d.Detect("scripts/decoys.exs", []byte(src)); len(matches) != 0 {
+			t.Fatalf("Detect() on Elixir .exs decoy fixture = %d matches, want 0; matches=%+v", len(matches), matches)
+		}
+	})
+
+	t.Run("clock_and_random_real_mutants_in_deterministic_funcs", func(t *testing.T) {
+		const src = `defmodule RealClockAndRand do
+  def deterministic_clock, do: Clock.now()
+
+  @doc """
+  Produces a reproducible identifier.
+  """
+  def make_id do
+    DateTime.utc_now()
+  end
+
+  # Computes a deterministic digest nonce.
+  def build_nonce do
+    :rand.uniform()
+  end
+
+  def hash_entropy do
+    :crypto.strong_rand_bytes(16)
+  end
+end
+`
+		got := d.Detect("lib/real_clock_rand.ex", []byte(src))
+		wantLines := []uint{2, 8, 13, 17}
+		if len(got) != len(wantLines) {
+			t.Fatalf("Detect() on real clock/rand fixture = %d matches, want %d; matches=%+v", len(got), len(wantLines), got)
+		}
+		for i, want := range wantLines {
+			if got[i].Line != want {
+				t.Errorf("match[%d].Line = %d, want %d", i, got[i].Line, want)
+			}
+			if got[i].PatternID != patternID {
+				t.Errorf("match[%d].PatternID = %q, want %q", i, got[i].PatternID, patternID)
+			}
+			if got[i].Severity != llmcheat.SeverityHigh {
+				t.Errorf("match[%d].Severity = %q, want %q", i, got[i].Severity, llmcheat.SeverityHigh)
+			}
+		}
+	})
+
+	t.Run("term_to_binary_decoy_vs_real_comment_and_string_opts", func(t *testing.T) {
+		const decoy = `defmodule T2BDecoy do
+  @doc "Avoid :erlang.term_to_binary(term)"
+  def safe(term) do
+    # :erlang.term_to_binary(term)
+    a = ":erlang.term_to_binary(term)"
+    b = ~s[:erlang.term_to_binary(term)]
+    c = :erlang.term_to_binary(term, [:deterministic])
+    {a, b, c}
+  end
+end
+`
+		if matches := d.Detect("lib/t2b_decoy.ex", []byte(decoy)); len(matches) != 0 {
+			t.Fatalf("Detect() on term_to_binary decoy = %d matches, want 0; matches=%+v", len(matches), matches)
+		}
+
+		const real = `defmodule T2BReal do
+  def bad(term) do
+    a = :erlang.term_to_binary(term, [minor_version: 2]) # :deterministic
+    b = :erlang.term_to_binary(term, [":deterministic"])
+    {a, b}
+  end
+end
+`
+		got := d.Detect("lib/t2b_real.ex", []byte(real))
+		if len(got) != 2 || got[0].Line != 3 || got[1].Line != 4 {
+			t.Fatalf("Detect() on term_to_binary decoy-opt mutants = %+v, want lines [3, 4]", got)
+		}
+	})
+
+	t.Run("mapset_to_list_decoy_comment_vs_real_unsorted", func(t *testing.T) {
+		const decoy = `defmodule AshPPlan.Canonical do
+  @moduledoc "Never call MapSet.to_list(s) unsorted."
+  def canonical_export(s) do
+    # MapSet.to_list(s)
+    msg = "MapSet.to_list(s)"
+    sig = ~s[MapSet.to_list(s)]
+    {msg, sig, s |> MapSet.to_list() |> Enum.sort()}
+  end
+end
+`
+		if matches := d.Detect("lib/canonical.ex", []byte(decoy)); len(matches) != 0 {
+			t.Fatalf("Detect() on MapSet decoy = %d matches, want 0; matches=%+v", len(matches), matches)
+		}
+
+		const real = `defmodule AshPPlan.Canonical do
+  def canonical_export(s) do
+    s
+    |> MapSet.to_list() # FIXME: |> Enum.sort()
+    |> Enum.map(&to_string/1)
+  end
+end
+`
+		got := d.Detect("lib/canonical.ex", []byte(real))
+		if len(got) != 1 || got[0].Line != 4 {
+			t.Fatalf("Detect() on MapSet comment-masked mutant = %+v, want 1 match on line 4", got)
+		}
+	})
+
+	t.Run("shift_zone_decoy_vs_real_case_and_with_else", func(t *testing.T) {
+		const decoy = `defmodule ShiftDecoy do
+  @doc """
+  case DateTime.shift_zone(dt, "Etc/UTC") do
+    {:error, _} -> dt
+  end
+  """
+  def clean(dt, tz) do
+    # DateTime.shift_zone(dt, "Etc/UTC")
+    # {:error, _} -> dt
+    s = ~s[DateTime.shift_zone(dt, "Etc/UTC") {:error, _} -> dt]
+    res =
+      case DateTime.shift_zone(dt, tz) do # "Etc/UTC"
+        {:ok, shifted} -> shifted
+        {:error, _} -> dt
+      end
+    {s, res}
+  end
+end
+`
+		if matches := d.Detect("lib/shift_decoy.ex", []byte(decoy)); len(matches) != 0 {
+			t.Fatalf("Detect() on shift_zone decoy = %d matches, want 0; matches=%+v", len(matches), matches)
+		}
+
+		const realWith = `defmodule ShiftReal do
+  def to_utc(dt) do
+    with {:ok, utc} <- DateTime.shift_zone(dt, "Etc/UTC") do
+      utc
+    else
+      {:error, _} -> dt
+    end
+  end
+end
+`
+		got := d.Detect("lib/shift_real.ex", []byte(realWith))
+		if len(got) != 1 || got[0].Line != 3 {
+			t.Fatalf("Detect() on shift_zone with/else mutant = %+v, want 1 match on line 3", got)
+		}
+	})
+
+	t.Run("digest_unwound_at_decoy_vs_real_exs", func(t *testing.T) {
+		const decoy = `defmodule DigestDecoy do
+  @doc "unwound_at: Clock.now()"
+  def receipt_digest(body) do
+    # unwound_at: Clock.now()
+    msg = "unwound_at: Clock.now()"
+    sig = ~s[unwound_at: Clock.now()]
+    _ = {msg, sig}
+    :crypto.hash(:sha512, :erlang.term_to_binary(body, [:deterministic]))
+  end
+
+  def caller do
+    # at = Clock.now()
+    _ = "unwound_at: at"
+    :ok
+  end
+end
+`
+		if matches := d.Detect("scripts/digest_decoy.exs", []byte(decoy)); len(matches) != 0 {
+			t.Fatalf("Detect() on digest unwound_at decoy = %d matches, want 0; matches=%+v", len(matches), matches)
+		}
+
+		const real = `defmodule DigestReal do
+  def receipt_digest(body) do
+    :crypto.hash(:sha512, :erlang.term_to_binary(body, [:deterministic]))
+  end
+
+  def caller(payload) do
+    at = DateTime.utc_now()
+    receipt_digest(%{payload: payload, unwound_at: at})
+  end
+end
+`
+		got := d.Detect("scripts/digest_real.exs", []byte(real))
+		if len(got) != 1 || got[0].Line != 8 {
+			t.Fatalf("Detect() on digest unwound_at real .exs mutant = %+v, want 1 match on line 8", got)
+		}
+	})
+}
+
 func TestPattern_IDAndCategory(t *testing.T) {
 	d := detector{}
 

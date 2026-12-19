@@ -37,6 +37,7 @@ import (
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
+	"github.com/ossf/scorecard/v5/internal/llmcheat/elixirast"
 )
 
 const (
@@ -124,16 +125,27 @@ func (d detector) Detect(path string, content []byte) []llmcheat.Match {
 
 	var matches []llmcheat.Match
 
+	// For Elixir source files (.ex/.exs), use elixirast.Tokenize so banner
+	// checks inspect only top-of-file comment lines before the first code
+	// token, never text quoted inside @moduledoc, heredocs, strings,
+	// charlists, or sigils (and never borrowing tool references from code
+	// or @moduledoc lines that happen to fall within the first 5 lines).
+	leadingLimit := len(allLines)
+	if elixirast.IsElixirFile(path) {
+		leadingLimit = elixirLeadingCommentLimit(content, len(allLines))
+	}
+
 	// Check 1: ggen_igniter banner completeness (Do not edit + regen command)
 	// and canonical ontology path check. For .eex templates, scan the full
 	// file because frontmatter and <% ... %> setup routinely precede line 5.
-	matches = append(matches, detectGgenIgniterBanner(path, allLines)...)
+	matches = append(matches, detectGgenIgniterBanner(path, allLines, leadingLimit)...)
 
 	// Check 2: generic generated-file banner missing tool reference (strictly
-	// scoped to the first maxBannerLines lines).
+	// scoped to the first maxBannerLines lines, and for .ex/.exs strictly
+	// within leadingLimit top-of-file comment lines).
 	headerLimit := maxBannerLines
-	if len(allLines) < headerLimit {
-		headerLimit = len(allLines)
+	if leadingLimit < headerLimit {
+		headerLimit = leadingLimit
 	}
 	lines := allLines[:headerLimit]
 
@@ -173,12 +185,38 @@ func isEEXTemplate(path string) bool {
 	return strings.HasSuffix(strings.ToLower(path), ".eex")
 }
 
-func detectGgenIgniterBanner(path string, allLines []string) []llmcheat.Match {
+func elixirLeadingCommentLimit(content []byte, totalLines int) int {
+	tokens, errs := elixirast.Tokenize(string(content))
+	firstCodeLine := totalLines + 1
+	for _, tok := range tokens {
+		if tok.Kind == elixirast.TokNewline || tok.Kind == elixirast.TokEOF {
+			continue
+		}
+		if tok.Span.Line > 0 && tok.Span.Line < firstCodeLine {
+			firstCodeLine = tok.Span.Line
+		}
+		break
+	}
+	for _, err := range errs {
+		if err.Span.Line > 0 && err.Span.Line < firstCodeLine {
+			firstCodeLine = err.Span.Line
+		}
+	}
+	if firstCodeLine <= 1 {
+		return 0
+	}
+	if firstCodeLine-1 < totalLines {
+		return firstCodeLine - 1
+	}
+	return totalLines
+}
+
+func detectGgenIgniterBanner(path string, allLines []string, leadingLimit int) []llmcheat.Match {
 	limit := maxBannerLines
 	if isEEXTemplate(path) {
 		limit = len(allLines)
-	} else if len(allLines) < limit {
-		limit = len(allLines)
+	} else if leadingLimit < limit {
+		limit = leadingLimit
 	}
 
 	idx := -1
@@ -195,8 +233,8 @@ func detectGgenIgniterBanner(path string, allLines []string) []llmcheat.Match {
 	// Collect the banner line plus up to 5 contiguous comment/header lines.
 	end := idx + 1
 	maxEnd := idx + 6
-	if maxEnd > len(allLines) {
-		maxEnd = len(allLines)
+	if maxEnd > leadingLimit {
+		maxEnd = leadingLimit
 	}
 	for end < maxEnd {
 		t := strings.TrimSpace(allLines[end])

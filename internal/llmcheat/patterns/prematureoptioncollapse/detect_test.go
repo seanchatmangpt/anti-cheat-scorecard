@@ -280,3 +280,251 @@ end
 		})
 	}
 }
+
+func TestDetectElixirASTDecoysAndMutants(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		path      string
+		src       string
+		wantCount int
+		wantLine  uint
+	}{
+		{
+			name: "decoy: comments containing both Elixir patterns",
+			path: "lib/decoy_comments.ex",
+			src: `defmodule DecoyComments do
+  # case Enum.reject(task.outcomes, &(&1 in task.terminal_outcomes)) do
+  #   [_only] -> [next]
+  #   [_] -> [next]
+  # end
+  # root_tasks = [hd(domain.methods).task]
+  def run(task), do: task.outcomes
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "mutant: real patterns with nearby comments",
+			path: "lib/mutant_comments.ex",
+			src: `defmodule MutantComments do
+  def run(task, domain, next) do
+    # drop terminal outcomes
+    res =
+      case Enum.reject(task.outcomes, &(&1 in task.terminal_outcomes)) do
+        [_only] ->
+          # collapse to single next
+          [next]
+        _other ->
+          [next, :terminal]
+      end
+    # collapse root tasks
+    {res, [hd(domain.methods).task]}
+  end
+end
+`,
+			wantCount: 2,
+		},
+		{
+			name: "decoy: @moduledoc and @doc heredocs and single-line docs",
+			path: "lib/decoy_docs.ex",
+			src: `defmodule DecoyDocs do
+  @moduledoc """
+  Do NOT write:
+    case Enum.reject(task.outcomes, &(&1 in task.terminal_outcomes)) do
+      [_only] -> [next]
+    end
+  or:
+    [hd(domain.methods).task]
+  """
+
+  @doc "Previously defaulted to [hd(domain.methods).task]"
+  def clean(domain), do: {:ok, Enum.map(domain.methods, & &1.task)}
+
+  @doc """
+  Avoid:
+    Enum.reject(task.outcomes, &(&1 in task.terminal_outcomes))
+    [_] -> [next]
+  """
+  def clean_fond(task, next), do: [next | task.terminal_outcomes]
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "mutant: @moduledoc decoy alongside real [_] -> [next] collapse",
+			path: "lib/mutant_with_doc.ex",
+			src: `defmodule MutantWithDoc do
+  @moduledoc """
+  Example anti-pattern:
+    [hd(domain.methods).task]
+  """
+  def branches(task, next) do
+    case Enum.reject(task.outcomes, &(&1 in task.terminal_outcomes)) do
+      [_] -> [next]
+      _ -> [next, :terminal]
+    end
+  end
+end
+`,
+			wantCount: 1,
+			wantLine:  8,
+		},
+		{
+			name: "decoy: string literals, heredocs, and stringified args/body",
+			path: "lib/decoy_strings.ex",
+			src: `defmodule DecoyStrings do
+  def examples(task, _next) do
+    _a = "case Enum.reject(task.outcomes, &(&1 in task.terminal_outcomes)) do [_only] -> [next] end"
+    _b = "[hd(domain.methods).task]"
+    _c = """
+    [hd(domain.methods).task]
+    Enum.reject(task.outcomes, &(&1 in task.terminal_outcomes))
+    [_only] -> [next]
+    """
+    case Enum.reject(task.outcomes, fn _ -> "task.terminal_outcomes" end) do
+      [_only] -> "[next]"
+      _ -> :ok
+    end
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "mutant: real Enum.reject collapse after string decoys",
+			path: "lib/mutant_after_strings.ex",
+			src: `defmodule MutantAfterStrings do
+  def run(task, next) do
+    _msg = "[hd(domain.methods).task]"
+    case Enum.reject(task.outcomes, &(&1 in task.terminal_outcomes)) do
+      [_only] -> [next]
+      _ -> [next, :terminal]
+    end
+  end
+end
+`,
+			wantCount: 1,
+			wantLine:  5,
+		},
+		{
+			name: "decoy: sigils (~s, ~S, ~r) containing patterns",
+			path: "lib/decoy_sigils.ex",
+			src: `defmodule DecoySigils do
+  def patterns(task) do
+    _s = ~s(Enum.reject(task.outcomes, &(&1 in task.terminal_outcomes)) [_only] -> [next])
+    _r = ~r/\[hd\(domain\.methods\)\.task\]/
+    _heredoc = ~S"""
+    [hd(domain.methods).task]
+    case Enum.reject(task.outcomes, &(&1 in task.terminal_outcomes)) do
+      [_] -> [next]
+    end
+    """
+    case Enum.reject(task.outcomes, &(&1 in task.terminal_outcomes)) do
+      [_only] -> ~s([next])
+      _ -> :ok
+    end
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "mutant: sigil decoy alongside real multiline [hd(domain.methods).task]",
+			path: "lib/mutant_with_sigil.ex",
+			src: `defmodule MutantWithSigil do
+  def run(domain) do
+    _pat = ~s([hd(domain.methods).task])
+    [
+      hd(domain.methods) # pick first
+      .task
+    ]
+  end
+end
+`,
+			wantCount: 1,
+			wantLine:  5,
+		},
+		{
+			name: "decoy: comment [next] inside [_] clause whose real body preserves outcomes",
+			path: "lib/decoy_comment_rhs.ex",
+			src: `defmodule DecoyCommentRHS do
+  def branches(task, next) do
+    case Enum.reject(task.outcomes, &(&1 in task.terminal_outcomes)) do
+      [_] ->
+        # [next]
+        [next, :terminal]
+      _ ->
+        [next]
+    end
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "decoy: Enum.reject and [_only] -> [next] in different functions",
+			path: "lib/decoy_cross_func.ex",
+			src: `defmodule DecoyCrossFunc do
+  defp a(task) do
+    Enum.reject(task.outcomes, &(&1 in task.terminal_outcomes))
+  end
+
+  defp b(items, next) do
+    case items do
+      [_only] -> [next]
+      _ -> items
+    end
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "decoy: unbracketed hd(domain.methods) and multi-element list",
+			path: "lib/decoy_hd_forms.ex",
+			src: `defmodule DecoyHdForms do
+  def run(domain) do
+    _first = hd(domain.methods)
+    [hd(domain.methods).task, :fallback]
+  end
+end
+`,
+			wantCount: 0,
+		},
+		{
+			name: "mutant: non-test .exs script triggers [hd(domain.methods)]",
+			path: "scripts/plan.exs",
+			src: `root_tasks = [hd(domain.methods)]
+`,
+			wantCount: 1,
+			wantLine:  1,
+		},
+		{
+			name: "decoy: test .exs path remains excluded",
+			path: "test/plan_test.exs",
+			src: `root_tasks = [hd(domain.methods).task]
+`,
+			wantCount: 0,
+		},
+	}
+
+	d := newDetector()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := d.Detect(tt.path, []byte(tt.src))
+			if len(got) != tt.wantCount {
+				t.Fatalf("Detect(%s) = %d matches, want %d: %+v", tt.path, len(got), tt.wantCount, got)
+			}
+			if tt.wantCount == 1 && tt.wantLine != 0 && got[0].Line != tt.wantLine {
+				t.Errorf("Match.Line = %d, want %d", got[0].Line, tt.wantLine)
+			}
+			for _, m := range got {
+				if m.PatternID != patternID || m.Category != category {
+					t.Errorf("unexpected Match identity: %+v", m)
+				}
+			}
+		})
+	}
+}

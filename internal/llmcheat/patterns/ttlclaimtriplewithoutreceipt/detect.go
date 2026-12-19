@@ -46,6 +46,7 @@ import (
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
+	"github.com/ossf/scorecard/v5/internal/llmcheat/elixirast"
 )
 
 const (
@@ -85,12 +86,14 @@ var quotedObjectRe = regexp.MustCompile(`(` + termPattern + `)\s+(?:"([^"]*)"|'(
 // (unquoted) xsd:boolean literal shorthand, e.g. `ex:verified true .`.
 var boolObjectRe = regexp.MustCompile(`(?i)(` + termPattern + `)\s+\b(true|false)\b`)
 
-// hardcodedStandingOutcomeRe matches Elixir standing-chain generator calls
-// (entry/make) that hardcode a strong outcome literal instead of threading a
-// per-pair observed standing variable, e.g.:
-//
-//	entry(p.hash, "o:" <> eid, @outcome, "ALIVE", subject, task, false, p.hash)
-var hardcodedStandingOutcomeRe = regexp.MustCompile(`(?i)\b(?:entry|make)\s*\([^#\n]*(?:@outcome|:outcome|"outcome")\s*,\s*"(ALIVE|VERIFIED|DONE|COMPLETE)"`)
+// elixirStrongOutcomes are the exact (case-insensitive) hardcoded outcome
+// string literals flagged in Elixir standing-chain entry/make constructors.
+var elixirStrongOutcomes = map[string]bool{
+	"alive":    true,
+	"verified": true,
+	"done":     true,
+	"complete": true,
+}
 
 // detector is the unexported implementation of llmcheat.Pattern for this
 // pattern. It holds no state: Detect is a pure function of its arguments.
@@ -105,7 +108,7 @@ func init() {
 }
 
 // Detect scans:
-//   - .ex files for hardcoded strong standing outcomes (e.g. "ALIVE") inside
+//   - .ex/.exs files for hardcoded strong standing outcomes (e.g. "ALIVE") inside
 //     standing-chain entry/make constructors (checked BEFORE the .ttl-only
 //     file-wide "receipt"/"evidence" exemption, because receipt-ledger
 //     generators always mention "receipt");
@@ -116,7 +119,7 @@ func (detector) Detect(path string, content []byte) []llmcheat.Match {
 	if len(content) == 0 {
 		return nil
 	}
-	if strings.EqualFold(filepath.Ext(path), ".ex") {
+	if elixirast.IsElixirFile(path) {
 		return detectElixirStandingGenerator(path, content)
 	}
 	if !isTTLPath(path) {
@@ -212,18 +215,27 @@ func severityFor(object string) llmcheat.Severity {
 }
 
 // detectElixirStandingGenerator flags Elixir standing-chain generator calls
-// that hardcode an outcome literal (such as "ALIVE") instead of passing a
-// per-pair observed standing variable.
+// (entry/make) that hardcode a strong outcome literal (such as "ALIVE")
+// instead of passing a per-pair observed standing variable, using elixirast so
+// comments, strings, @doc/@moduledoc, and sigils cannot trigger false positives.
 func detectElixirStandingGenerator(path string, content []byte) []llmcheat.Match {
+	ast := elixirast.Parse(path, string(content))
+	if ast == nil {
+		return nil
+	}
 	var matches []llmcheat.Match
-	for i, line := range splitLines(content) {
-		code := stripElixirLineComment(line)
-		m := hardcodedStandingOutcomeRe.FindStringSubmatch(code)
-		if m == nil {
+	for _, call := range elixirast.AllCalls(ast) {
+		if !isElixirStandingConstructor(call.Name) {
 			continue
 		}
-		claimed := m[1]
-		lineNo := uint(i + 1)
+		claimed, ok := hardcodedStandingOutcomeArg(call.ArgsRaw)
+		if !ok {
+			continue
+		}
+		lineNo := uint(call.Span.Line)
+		if lineNo == 0 {
+			lineNo = 1
+		}
 		matches = append(matches, llmcheat.Match{
 			PatternID: patternID,
 			Category:  category,
@@ -239,29 +251,58 @@ func detectElixirStandingGenerator(path string, content []byte) []llmcheat.Match
 	return matches
 }
 
-// stripElixirLineComment removes a trailing '#' comment outside double-quoted
-// string literals.
-func stripElixirLineComment(line string) string {
-	inString := false
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if inString {
-			if c == '\\' && i+1 < len(line) {
-				i++
-				continue
-			}
-			if c == '"' {
-				inString = false
-			}
+func isElixirStandingConstructor(name string) bool {
+	return strings.EqualFold(name, "entry") || strings.EqualFold(name, "make")
+}
+
+func hardcodedStandingOutcomeArg(args []string) (string, bool) {
+	for i := 0; i+1 < len(args); i++ {
+		if !isElixirOutcomeMarker(args[i]) {
 			continue
 		}
-		if c == '"' {
-			inString = true
-		} else if c == '#' {
-			return line[:i]
+		if claimed, ok := parseElixirStrongOutcomeLiteral(args[i+1]); ok {
+			return claimed, true
 		}
 	}
-	return line
+	return "", false
+}
+
+func meaningfulElixirTokens(raw string) []elixirast.Token {
+	toks, _ := elixirast.Tokenize(raw)
+	out := make([]elixirast.Token, 0, len(toks))
+	for _, tok := range toks {
+		if tok.Kind == elixirast.TokNewline || tok.Kind == elixirast.TokEOF {
+			continue
+		}
+		out = append(out, tok)
+	}
+	return out
+}
+
+func isElixirOutcomeMarker(raw string) bool {
+	toks := meaningfulElixirTokens(raw)
+	switch len(toks) {
+	case 1:
+		return (toks[0].Kind == elixirast.TokAtom || toks[0].Kind == elixirast.TokString) &&
+			strings.EqualFold(toks[0].Value, "outcome")
+	case 2:
+		return toks[0].Kind == elixirast.TokOp && toks[0].Value == "@" &&
+			toks[1].Kind == elixirast.TokIdent && strings.EqualFold(toks[1].Value, "outcome")
+	default:
+		return false
+	}
+}
+
+func parseElixirStrongOutcomeLiteral(raw string) (string, bool) {
+	toks := meaningfulElixirTokens(raw)
+	if len(toks) != 1 || toks[0].Kind != elixirast.TokString {
+		return "", false
+	}
+	val := toks[0].Value
+	if !elixirStrongOutcomes[strings.ToLower(val)] {
+		return "", false
+	}
+	return val, true
 }
 
 // isTTLPath reports whether path names a Turtle file by extension.

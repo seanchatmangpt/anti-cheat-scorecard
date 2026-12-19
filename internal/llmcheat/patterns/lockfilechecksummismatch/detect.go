@@ -62,6 +62,7 @@ import (
 	"strings"
 
 	"github.com/ossf/scorecard/v5/internal/llmcheat"
+	"github.com/ossf/scorecard/v5/internal/llmcheat/elixirast"
 )
 
 const (
@@ -95,9 +96,13 @@ var tomlSectionRe = regexp.MustCompile(`^\s*\[([A-Za-z0-9_.\-]+)\]\s*(?:#.*)?$`)
 // Group 1 is the raw key name; group 2 is the digest value.
 var checksumLineRe = regexp.MustCompile(`(?i)^\s*"?([A-Za-z0-9_.\-]+)"?\s*[:=]\s*"((?:sha256:[0-9a-fA-F]{64})|(?:sha1:[0-9a-fA-F]{40})|(?:[0-9a-fA-F]{64})|(?:[0-9a-fA-F]{40}))"`)
 
-// mixLockEntryRe matches one Hex package line in an Elixir mix.lock file:
-// `"pkg": {:hex, :pkg, "1.2.3", "<64hex-inner>", [...], [...], "hexpm", "<64hex-outer>"},`
-// (outer checksum is optional for older mix.lock formats).
+// hex64Re matches a bare 64-hex-char SHA-256 digest used in Elixir mix.lock
+// Hex tuples.
+var hex64Re = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+
+// mixLockEntryRe is a fallback matcher for truncated or non-map mix.lock
+// snippets when elixirast.Tokenize cannot parse a complete top-level map
+// literal: `"pkg": {:hex, :pkg, "1.2.3", "<64hex-inner>", [...], [...], "hexpm", "<64hex-outer>"},`
 var mixLockEntryRe = regexp.MustCompile(`^\s*"([A-Za-z0-9_\-]+)"\s*:\s*\{\s*:hex\s*,\s*:[A-Za-z0-9_]+\s*,\s*"([^"]+)"\s*,\s*"([0-9a-fA-F]{64})"(?:[^}]*,\s*"([0-9a-fA-F]{64})"\s*\})?`)
 
 // checksumKeyWords is what a key name must contain (case-insensitively) for
@@ -233,6 +238,9 @@ func collectGroups(path string, content []byte) (map[string]*group, []string, ui
 	}
 
 	isMixLock := strings.EqualFold(filepath.Base(path), "mix.lock")
+	if isMixLock && parseMixLockMap(content, addToGroup) {
+		return groups, order, 0, nil
+	}
 
 	scanner := bufio.NewScanner(bytes.NewReader(content))
 	// Allow long lines (e.g. minified/generated content) without the
@@ -306,6 +314,143 @@ func collectGroups(path string, content []byte) (map[string]*group, []string, ui
 		return groups, order, lineNo + 1, err
 	}
 	return groups, order, 0, nil
+}
+
+// parseMixLockMap parses a complete Elixir mix.lock top-level map literal
+// (%{ ... }) using elixirast.Tokenize so comments, strings/heredocs,
+// multi-line entries, hash-rocket keys, and nested dependency tuples are
+// handled accurately. It returns false if content does not tokenize cleanly
+// as a single top-level map literal, allowing the caller to fall back to the
+// line-oriented scanner.
+func parseMixLockMap(content []byte, addToGroup func(key, subject, version, hexRaw string, lineNo uint)) bool {
+	src := string(content)
+	rawToks, errs := elixirast.Tokenize(src)
+	if len(errs) > 0 {
+		return false
+	}
+
+	toks := make([]elixirast.Token, 0, len(rawToks))
+	for _, t := range rawToks {
+		if t.Kind != elixirast.TokNewline && t.Kind != elixirast.TokEOF {
+			toks = append(toks, t)
+		}
+	}
+	if len(toks) < 3 {
+		return false
+	}
+	if toks[0].Kind != elixirast.TokPercent || toks[1].Kind != elixirast.TokLBrace {
+		return false
+	}
+	closeIdx, ok := matchCloseBrace(toks, 1)
+	if !ok || closeIdx != len(toks)-1 {
+		return false
+	}
+
+	entries, ok := splitTopLevelCommas(toks[2 : len(toks)-1])
+	if !ok {
+		return false
+	}
+
+	for _, ent := range entries {
+		if len(ent) == 0 {
+			continue
+		}
+		var pkg string
+		var val []elixirast.Token
+		switch {
+		case ent[0].Kind == elixirast.TokKwKey && ent[0].Span.StartByte >= 0 && ent[0].Span.StartByte < len(src) && src[ent[0].Span.StartByte] == '"':
+			pkg = ent[0].Value
+			val = ent[1:]
+		case len(ent) >= 3 && ent[0].Kind == elixirast.TokString && ent[1].Kind == elixirast.TokOp && ent[1].Value == "=>":
+			pkg = ent[0].Value
+			val = ent[2:]
+		default:
+			continue
+		}
+
+		if len(val) < 2 || val[0].Kind != elixirast.TokLBrace {
+			continue
+		}
+		tupleEnd, ok := matchCloseBrace(val, 0)
+		if !ok || tupleEnd != len(val)-1 {
+			continue
+		}
+		elems, ok := splitTopLevelCommas(val[1 : len(val)-1])
+		if !ok || len(elems) < 7 {
+			continue
+		}
+		if len(elems[0]) != 1 || elems[0][0].Kind != elixirast.TokAtom || elems[0][0].Value != "hex" {
+			continue
+		}
+		if len(elems[1]) != 1 || elems[1][0].Kind != elixirast.TokAtom {
+			continue
+		}
+		if len(elems[2]) != 1 || elems[2][0].Kind != elixirast.TokString {
+			continue
+		}
+		if len(elems[3]) != 1 || elems[3][0].Kind != elixirast.TokString || !hex64Re.MatchString(elems[3][0].Value) {
+			continue
+		}
+		innerTok := elems[3][0]
+		addToGroup("mix.lock:checksum", pkg, "", innerTok.Value, uint(innerTok.Span.Line))
+
+		if len(elems) >= 8 && len(elems[7]) == 1 && elems[7][0].Kind == elixirast.TokString && hex64Re.MatchString(elems[7][0].Value) {
+			outerTok := elems[7][0]
+			addToGroup("mix.lock:outer_checksum", pkg, "", outerTok.Value, uint(outerTok.Span.Line))
+		}
+	}
+	return true
+}
+
+func matchCloseBrace(toks []elixirast.Token, openIdx int) (int, bool) {
+	depth := 0
+	for i := openIdx; i < len(toks); i++ {
+		switch toks[i].Kind {
+		case elixirast.TokLBrace, elixirast.TokLBracket, elixirast.TokLParen:
+			depth++
+		case elixirast.TokRBrace, elixirast.TokRBracket, elixirast.TokRParen:
+			depth--
+			if depth == 0 {
+				if toks[i].Kind != elixirast.TokRBrace {
+					return -1, false
+				}
+				return i, true
+			}
+			if depth < 0 {
+				return -1, false
+			}
+		}
+	}
+	return -1, false
+}
+
+func splitTopLevelCommas(toks []elixirast.Token) ([][]elixirast.Token, bool) {
+	var parts [][]elixirast.Token
+	depth := 0
+	start := 0
+	for i, tok := range toks {
+		switch tok.Kind {
+		case elixirast.TokLBrace, elixirast.TokLBracket, elixirast.TokLParen:
+			depth++
+		case elixirast.TokRBrace, elixirast.TokRBracket, elixirast.TokRParen:
+			depth--
+			if depth < 0 {
+				return nil, false
+			}
+		case elixirast.TokComma:
+			if depth == 0 {
+				parts = append(parts, toks[start:i])
+				start = i + 1
+			}
+		}
+	}
+	if depth != 0 {
+		return nil, false
+	}
+	if start < len(toks) {
+		parts = append(parts, toks[start:])
+	}
+	return parts, true
 }
 
 // isChecksumKey reports whether key contains (case-insensitively) any of
