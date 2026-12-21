@@ -1,3 +1,5 @@
+> **ARCHIVED:** Consolidated into [`seanchatmangpt/anti-cheat`](https://github.com/seanchatmangpt/anti-cheat). Retained read-only as rollback history.
+
 # anti-cheat-scorecard
 
 `anti-cheat-scorecard` is a Go fork of [`ossf/scorecard`](https://github.com/ossf/scorecard) that adds one
